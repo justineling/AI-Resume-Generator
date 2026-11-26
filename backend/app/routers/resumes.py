@@ -95,12 +95,24 @@ def change_layout(resume_id: int, payload: LayoutIn, session: Session = Depends(
         spec["layout"] = payload.layout
     if payload.theme:
         spec["theme"] = payload.theme
+    old_html = r.html or ""
     r.spec = spec
     r.theme = spec.get("theme", r.theme)
     r.html = render_resume_html(spec)
     r.version += 1
     r.updated_at = datetime.now()
     session.add(r)
+    # 切换版式基于 spec 重渲染会覆盖手工 HTML 改动：记录一条 EditLog，方便随时一键回退
+    if old_html and old_html != r.html:
+        session.add(EditLog(
+            resume_id=r.id,
+            instruction=f"切换版式（{spec.get('layout', '')} / {r.theme}）",
+            scope="whole",
+            target="",
+            ok=True,
+            before_html=old_html,
+            after_html=r.html,
+        ))
     session.commit()
     session.refresh(r)
     return _out(r)

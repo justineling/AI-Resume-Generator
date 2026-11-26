@@ -3,7 +3,7 @@ import { api, connectEvents } from "./api.js";
 import { $, $$, el, toast } from "./ui.js";
 import { initProfile, isProfileEmpty, currentProfile, isProfileDirty } from "./profile.js";
 import { initChat, refreshChats, applyChatEvent } from "./chat.js";
-import { initResume, refreshResumes, openResume } from "./resume.js";
+import { initResume, refreshResumes, openResume, flushResumeSave, ensureResumeEditorReady } from "./resume.js";
 
 let activeView = "workspace";
 
@@ -32,6 +32,10 @@ async function ensureProviders() {
 
 function switchView(name) {
   const prev = activeView;
+  // 离开 03 简历前立刻把未落库改动同步保存，避免误点切页丢失编辑
+  if (prev === "resume" && name !== "resume") {
+    flushResumeSave();
+  }
   // 从 01 资料切去 02 工作区且有未保存改动时温和提醒（不打断切换）
   if (prev === "profile" && name === "workspace" && isProfileDirty()) {
     toast("「01 资料」有未保存修改（已暂存本地草稿），生成前请记得点保存", "warn", 4500);
@@ -45,7 +49,10 @@ function switchView(name) {
   });
   $$(".view").forEach((v) => v.classList.toggle("is-active", v.dataset.view === name));
   if (name === "workspace") refreshChats();
-  if (name === "resume") refreshResumes();
+  if (name === "resume") {
+    refreshResumes();
+    ensureResumeEditorReady();
+  }
   $(".main").scrollTop = 0;
 }
 

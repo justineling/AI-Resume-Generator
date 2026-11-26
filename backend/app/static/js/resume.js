@@ -12,10 +12,88 @@ const LAYOUTS = [
 
 const THEMES = ["ark", "endfield", "exa", "corporate"];
 
-let current = null;      // 当前简历对象
-let dirty = false;
+const RESUME_DRAFT_PREFIX = "arg.resume.draft.";
+const AUTOSAVE_DELAY_MS = 1200;
+
+let current = null;        // 当前简历对象
+let dirty = false;         // 所见即所得或源码存在未落库改动
+let sourceDirty = false;   // HTML 源码框存在尚未同步到编辑器的改动
+let activeTab = "wysiwyg";
+let lastSavedHtml = "";    // 最近一次与服务端同步的 HTML，用于过滤无实际改动的按键事件
+let autoSaveTimer = null;
+let savingPromise = null;
 let layoutPick = { layout: "single-column", theme: "ark" };
 let openHandlerView = null;
+
+function draftKey(id) {
+  return `${RESUME_DRAFT_PREFIX}${id}`;
+}
+
+function saveLocalDraft(id, version, html) {
+  if (!id) return;
+  try {
+    localStorage.setItem(draftKey(id), JSON.stringify({ version, html, ts: Date.now() }));
+  } catch { /* 忽略配额或隐私模式异常 */ }
+}
+
+function readLocalDraft(id) {
+  if (!id) return null;
+  try {
+    const raw = localStorage.getItem(draftKey(id));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.html === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearLocalDraft(id) {
+  if (!id) return;
+  try {
+    localStorage.removeItem(draftKey(id));
+  } catch { /* 忽略 */ }
+}
+
+function cancelAutoSaveTimer() {
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
+}
+
+function scheduleAutoSave() {
+  cancelAutoSaveTimer();
+  autoSaveTimer = setTimeout(() => {
+    autoSaveTimer = null;
+    if (current && (dirty || sourceDirty)) {
+      saveResume({ silent: true });
+    }
+  }, AUTOSAVE_DELAY_MS);
+}
+
+// 供 app.js 视图切换 / 页面隐藏时调用：立刻把未保存修改落库，绝不让用户误点丢失改动
+export async function flushResumeSave() {
+  cancelAutoSaveTimer();
+  if (!current || (!dirty && !sourceDirty)) return;
+  if (sourceDirty) {
+    const html = $("#source-area").value;
+    setEditorHtml(html);
+    sourceDirty = false;
+  }
+  await saveResume({ silent: true });
+}
+
+// 切回 03 简历视图时确保 iframe 仍处于可编辑状态（部分浏览器在 display:none 切回后会复位 designMode）
+export function ensureResumeEditorReady() {
+  if (!current) return;
+  const frame = $("#editor-frame");
+  const doc = frame && frame.contentDocument;
+  if (!doc) return;
+  try {
+    if (doc.designMode !== "on") doc.designMode = "on";
+  } catch { /* 忽略 */ }
+}
 
 export function initResume(switchView) {
   openHandlerView = switchView;
@@ -25,7 +103,7 @@ export function initResume(switchView) {
     tab.addEventListener("click", () => selectTab(tab.dataset.tab));
   });
 
-  $("#btn-save-resume").addEventListener("click", saveResume);
+  $("#btn-save-resume").addEventListener("click", () => saveResume({ silent: false }));
   $("#btn-print").addEventListener("click", printResume);
   $("#btn-download").addEventListener("click", downloadResume);
   $("#btn-delete-resume").addEventListener("click", deleteResume);
@@ -34,9 +112,30 @@ export function initResume(switchView) {
   $("#btn-ai-undo").addEventListener("click", undoEdit);
   $("#btn-apply-layout").addEventListener("click", applyLayout);
 
+  // HTML 源码框编辑时实时标脏并自动保存草稿
+  $("#source-area").addEventListener("input", () => {
+    if (!current) return;
+    sourceDirty = true;
+    markDirty($("#source-area").value);
+  });
+
   $("#resume-list").addEventListener("click", (ev) => {
     const item = ev.target.closest(".resume-item");
     if (item) openResume(Number(item.dataset.id));
+  });
+
+  // 切出标签页 / 关闭页面前立即落盘草稿并尝试同步到服务端
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden" && current && (dirty || sourceDirty)) {
+      const html = sourceDirty ? $("#source-area").value : getEditorHtml();
+      saveLocalDraft(current.id, current.version, html);
+      flushResumeSave();
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    if (!current || (!dirty && !sourceDirty)) return;
+    const html = sourceDirty ? $("#source-area").value : getEditorHtml();
+    saveLocalDraft(current.id, current.version, html);
   });
 
   // 源码框与编辑器双向：切到源码 tab 时同步一次
@@ -50,7 +149,7 @@ function bindShortcuts() {
       const view = document.querySelector('.view[data-view="resume"]');
       if (view && view.classList.contains("is-active") && current) {
         ev.preventDefault();
-        saveResume();
+        saveResume({ silent: false });
       }
     }
   });
@@ -92,26 +191,60 @@ function renderList(list) {
 
 export async function openResume(id) {
   try {
+    // 切换前先保存当前正在编辑的简历，避免误点左侧列表或工作区按钮丢改动
+    if (current && (dirty || sourceDirty)) {
+      await flushResumeSave();
+    }
+
     const r = await api.getResume(id);
+    // 再次点开同一份未在服务端变更的简历：不重置 iframe，保留光标与编辑态
+    if (current && current.id === r.id && current.version === r.version && lastSavedHtml === r.html) {
+      $("#studio-work").hidden = false;
+      $("#studio-placeholder").hidden = true;
+      if (openHandlerView) openHandlerView("resume");
+      ensureResumeEditorReady();
+      return;
+    }
+
+    cancelAutoSaveTimer();
     current = r;
     dirty = false;
+    sourceDirty = false;
+    lastSavedHtml = r.html || "";
     layoutPick = { layout: (r.spec && r.spec.layout) || "single-column", theme: r.theme || "ark" };
+
+    // 若本地存在基于当前版本的未落库草稿，自动恢复，避免刷新/闪退丢编辑
+    let initialHtml = r.html;
+    let restoredDraft = false;
+    const draft = readLocalDraft(r.id);
+    if (draft && draft.version === r.version && draft.html && draft.html !== r.html) {
+      initialHtml = draft.html;
+      restoredDraft = true;
+    } else if (draft) {
+      clearLocalDraft(r.id);
+    }
 
     $("#studio-work").hidden = false;
     $("#studio-placeholder").hidden = true;
     $("#rs-title").textContent = r.title || `简历 #${r.id}`;
     $("#rs-meta").textContent = `RESUME-${String(r.id).padStart(4, "0")} · v${r.version} · ${r.theme} · ${fmtTime(r.updated_at)}`;
 
-    setEditorHtml(r.html);
-    $("#source-area").value = r.html;
-    $("#btn-save-resume").disabled = true;
-    setEditState(false);
+    setEditorHtml(initialHtml);
+    $("#source-area").value = initialHtml;
+    if (restoredDraft) {
+      markDirty(initialHtml);
+      toast("已恢复上次未保存的简历修改", "warn", 4500);
+    } else {
+      $("#btn-save-resume").disabled = true;
+      setEditState(false);
+    }
 
     renderLayoutOptions();
     await renderAnalysis(r);
     await renderEditHistory(r.id);
     selectTab("wysiwyg");
     if (openHandlerView) openHandlerView("resume");
+    await refreshResumes();
   } catch (err) {
     toast(`打开简历失败：${err.message}`, "err");
   }
@@ -127,8 +260,31 @@ function setEditorHtml(fragment) {
     if (!doc) return;
     try { doc.designMode = "on"; } catch { /* 某些浏览器需聚焦后设置 */ }
     doc.body.style.minHeight = "60vh";
-    doc.addEventListener("input", () => markDirty());
-    doc.addEventListener("keyup", () => markDirty());
+    // 浏览器 HTML 解析器可能会规范化自闭合标签等写法；未处于 dirty 时对齐基准值，
+    // 避免方向键/Ctrl+C 等无实质改动的 keyup 误触发自动保存。
+    if (!dirty) {
+      lastSavedHtml = doc.body.innerHTML;
+    }
+    const onChange = () => {
+      const htmlNow = doc.body ? doc.body.innerHTML : "";
+      if (htmlNow !== lastSavedHtml) {
+        markDirty(htmlNow);
+      }
+    };
+    doc.addEventListener("input", onChange);
+    doc.addEventListener("keyup", onChange);
+    doc.addEventListener("paste", () => setTimeout(onChange, 0));
+    doc.addEventListener("cut", () => setTimeout(onChange, 0));
+    // 编辑器失焦（如点击侧栏或其他按钮）时立刻落盘并触发同步保存
+    const win = frame.contentWindow;
+    if (win) {
+      win.addEventListener("blur", () => {
+        if (current && dirty) {
+          saveLocalDraft(current.id, current.version, getEditorHtml());
+          flushResumeSave();
+        }
+      });
+    }
   };
 }
 
@@ -138,65 +294,126 @@ function getEditorHtml() {
   return doc.body.innerHTML;
 }
 
-function markDirty() {
+function markDirty(htmlSnapshot) {
   dirty = true;
   $("#btn-save-resume").disabled = false;
-  setEditState(true);
+  setEditState(true, "有未保存修改（自动保存中…）");
+  if (current) {
+    const html = typeof htmlSnapshot === "string" ? htmlSnapshot : getEditorHtml();
+    saveLocalDraft(current.id, current.version, html);
+    scheduleAutoSave();
+  }
 }
 
-function setEditState(isDirty) {
+function setEditState(isDirty, label) {
   const node = $("#edit-state");
-  node.textContent = isDirty ? "有未保存修改" : "已同步";
+  node.textContent = label || (isDirty ? "有未保存修改" : "已同步");
   node.classList.toggle("is-dirty", isDirty);
 }
 
 function selectTab(name) {
+  // 离开「HTML 源码」且有改动时，自动同步回编辑器并触发自动保存，绝不静默丢弃
+  if (activeTab === "source" && name !== "source" && sourceDirty) {
+    const html = $("#source-area").value;
+    setEditorHtml(html);
+    sourceDirty = false;
+    markDirty(html);
+  }
+  activeTab = name;
   $$(".tab").forEach((t) => {
     const on = t.dataset.tab === name;
     t.classList.toggle("is-active", on);
     t.setAttribute("aria-selected", String(on));
   });
   $$(".tabpanel").forEach((p) => p.classList.toggle("is-active", p.dataset.panel === name));
-  if (name === "source") $("#source-area").value = getEditorHtml();
-  if (name === "wysiwyg" && $("#source-area").value) { /* 保持 */ }
+  if (name === "source" && !sourceDirty) $("#source-area").value = getEditorHtml();
+  if (name === "wysiwyg") ensureResumeEditorReady();
 }
 
 function applySource() {
   const html = $("#source-area").value;
+  sourceDirty = false;
   setEditorHtml(html);
-  markDirty();
-  toast("源码已应用到编辑器", "ok");
+  markDirty(html);
+  toast("源码已应用到编辑器，正在自动保存", "ok");
   selectTab("wysiwyg");
 }
 
 // --------------------------- 保存 --------------------------- //
-async function saveResume() {
+async function saveResume({ silent = false } = {}) {
   if (!current) return;
-  const html = getEditorHtml();
-  try {
-    const saved = await api.saveResume(current.id, { html });
-    current = { ...current, ...saved, html: saved.html };
+  cancelAutoSaveTimer();
+  // 串行化保存请求，防止自动保存与手动保存/失焦保存并发冲突
+  if (savingPromise) {
+    await savingPromise;
+    if (!dirty && !sourceDirty) return;
+  }
+
+  const targetId = current.id;
+  const html = sourceDirty ? $("#source-area").value : getEditorHtml();
+  if (sourceDirty) {
+    setEditorHtml(html);
+    sourceDirty = false;
+  }
+  // 内容未变且非手动触发 -> 跳过无效请求
+  if (silent && html === lastSavedHtml) {
     dirty = false;
+    clearLocalDraft(targetId);
     $("#btn-save-resume").disabled = true;
     setEditState(false);
-    $("#rs-meta").textContent = `RESUME-${String(saved.id).padStart(4, "0")} · v${saved.version} · ${saved.theme} · ${fmtTime(saved.updated_at)}`;
-    $("#source-area").value = saved.html;
-    await refreshResumes();
-    toast(`已保存（v${saved.version}）`, "ok");
-  } catch (err) {
-    toast(`保存失败：${err.message}`, "err");
+    return;
+  }
+
+  setEditState(true, "保存中…");
+  const run = (async () => {
+    try {
+      const saved = await api.saveResume(targetId, { html });
+      // 保存期间用户已切换到另一份简历时，不覆盖新简历状态
+      if (!current || current.id !== targetId) {
+        clearLocalDraft(targetId);
+        return;
+      }
+      current = { ...current, ...saved, html: saved.html };
+      lastSavedHtml = saved.html;
+      // 若保存往返期间用户又继续编辑了内容，保持 dirty 并安排下一轮自动保存
+      const latestNow = sourceDirty ? $("#source-area").value : getEditorHtml();
+      const editedDuringSave = latestNow !== html;
+      dirty = editedDuringSave;
+      $("#rs-meta").textContent = `RESUME-${String(saved.id).padStart(4, "0")} · v${saved.version} · ${saved.theme} · ${fmtTime(saved.updated_at)}`;
+      if (!editedDuringSave) {
+        clearLocalDraft(targetId);
+        $("#btn-save-resume").disabled = true;
+        $("#source-area").value = saved.html;
+        setEditState(false, silent ? `已自动保存 · ${fmtTime(saved.updated_at)}` : "已同步");
+      } else {
+        saveLocalDraft(targetId, saved.version, latestNow);
+        scheduleAutoSave();
+      }
+      await refreshResumes();
+      if (!silent) toast(`已保存（v${saved.version}）`, "ok");
+    } catch (err) {
+      setEditState(true, "自动保存失败，已保留本地草稿");
+      toast(`保存失败：${err.message}`, "err");
+    }
+  })();
+
+  savingPromise = run;
+  try {
+    await run;
+  } finally {
+    if (savingPromise === run) savingPromise = null;
   }
 }
 
 // --------------------------- 打印 / 下载 --------------------------- //
 async function printResume() {
   if (!current) return;
-  const html = getEditorHtml();
+  const html = sourceDirty ? $("#source-area").value : getEditorHtml();
   const w = window.open("", "_blank");
   if (!w) {
     // 弹窗被拦截：先保存，再退化为打开后端的独立打印视图（新标签页里按 Ctrl+P）
     toast("弹窗被拦截，改用独立打印视图", "warn");
-    if (dirty) await saveResume();
+    if (dirty || sourceDirty) await saveResume({ silent: true });
     window.open(api.previewUrl(current.id), "_blank");
     return;
   }
@@ -217,7 +434,7 @@ async function printResume() {
 async function downloadResume() {
   if (!current) return;
   // 若编辑器有未保存修改，先保存，保证下载的是最新版
-  if (dirty) await saveResume();
+  if (dirty || sourceDirty) await saveResume({ silent: true });
   const a = el("a", { href: api.downloadUrl(current.id), download: "" });
   document.body.appendChild(a); a.click(); a.remove();
   toast("已开始下载 HTML", "ok");
@@ -235,10 +452,14 @@ async function deleteResume() {
   if (!ok) return;
   try {
     await api.deleteResume(current.id);
+    clearLocalDraft(current.id);
+    cancelAutoSaveTimer();
     toast(`已删除「${label}」`, "ok");
     // 清空工作区，回到占位状态
     current = null;
     dirty = false;
+    sourceDirty = false;
+    lastSavedHtml = "";
     $("#studio-work").hidden = true;
     $("#studio-placeholder").hidden = false;
     await refreshResumes();
@@ -263,7 +484,7 @@ async function runAIEdit() {
 
   try {
     const res = await api.aiEdit(current.id, {
-      instruction, scope, target, current_html: getEditorHtml(),
+      instruction, scope, target, current_html: sourceDirty ? $("#source-area").value : getEditorHtml(),
     });
     if (!res.ok) {
       pushBubble("err", res.error || "修改失败");
@@ -272,7 +493,11 @@ async function runAIEdit() {
       setEditorHtml(res.html);
       $("#source-area").value = res.html;
       current = { ...current, html: res.html };
+      lastSavedHtml = res.html;
       dirty = false;
+      sourceDirty = false;
+      clearLocalDraft(current.id);
+      cancelAutoSaveTimer();
       $("#btn-save-resume").disabled = true;
       setEditState(false);
       pushBubble("ai", res.summary || "已完成修改");
@@ -296,7 +521,11 @@ async function undoEdit() {
     setEditorHtml(res.html);
     $("#source-area").value = res.html;
     current = { ...current, html: res.html };
+    lastSavedHtml = res.html;
     dirty = false;
+    sourceDirty = false;
+    clearLocalDraft(current.id);
+    cancelAutoSaveTimer();
     $("#btn-save-resume").disabled = true;
     setEditState(false);
     pushBubble("sys", "已回退到上一次编辑前");
@@ -367,15 +596,21 @@ function renderLayoutOptions() {
 async function applyLayout() {
   if (!current) return;
   try {
+    if (dirty || sourceDirty) await flushResumeSave();
     const saved = await api.changeLayout(current.id, layoutPick);
     current = { ...current, ...saved };
+    lastSavedHtml = saved.html;
     setEditorHtml(saved.html);
     $("#source-area").value = saved.html;
     $("#rs-meta").textContent = `RESUME-${String(saved.id).padStart(4, "0")} · v${saved.version} · ${saved.theme} · ${fmtTime(saved.updated_at)}`;
     dirty = false;
+    sourceDirty = false;
+    clearLocalDraft(current.id);
+    cancelAutoSaveTimer();
     $("#btn-save-resume").disabled = true;
     setEditState(false);
-    toast(`已切换版式：${layoutPick.layout} / ${layoutPick.theme}`, "ok");
+    toast(`已切换版式：${layoutPick.layout} / ${layoutPick.theme}（可随时在 AI 修改页回退）`, "ok");
+    await renderEditHistory(current.id);
     await refreshResumes();
   } catch (err) {
     toast(`切换版式失败：${err.message}`, "err");

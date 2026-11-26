@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light" />
   <title>AI RESUME GENERATOR / 岗位定制简历</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23080a0b'/%3E%3Crect x='6' y='14' width='4' height='12' fill='%2318d1ff' opacity='.55'/%3E%3Crect x='14' y='6' width='4' height='20' fill='%2318d1ff'/%3E%3Crect x='22' y='11' width='4' height='15' fill='%2318d1ff' opacity='.75'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/app.css?v=12" />
+  <link rel="stylesheet" href="/static/css/app.css?v=13" />
   <script>
     /* 在首帧之前套用已保存的颜色模式，避免先闪一下深色再切浅色 */
     (function () {
@@ -322,7 +322,7 @@
             <div class="studio-body">
               <div class="tabpanel is-active" data-panel="wysiwyg">
                 <div class="wysiwyg-bar">
-                  <span class="hint">直接在下方文档里点击修改文字与顺序。</span>
+                  <span class="hint">直接在下方文档里点击修改文字与顺序，改动会自动保存（也可按 Ctrl+S 手动保存）。</span>
                   <span class="spacer"></span>
                   <span class="edit-state" id="edit-state">已同步</span>
                 </div>
@@ -446,18 +446,20 @@
   <dialog id="chat-profile-dialog" class="dialog">
     <form method="dialog" class="dialog-form" id="chat-profile-form">
       <header class="dialog-head">
-        <span class="panel-code">CH-01 / SNAPSHOT</span>
-        <h2>本对话的资料</h2>
+        <span class="panel-code">CH-01 / OVERRIDE</span>
+        <h2>仅针对本岗位微调资料</h2>
       </header>
-      <p class="hint">在这里的修改只对当前对话生效，「资料」页里的总档案不受影响。生成简历时以这里的内容为准。</p>
+      <p class="hint">这里的修改<strong>只影响当前岗位生成的简历</strong>，不会改动「01 资料」里的总档案，也不影响其他岗位。若想修改经历、技能或学历等完整资料，请前往「01 资料」。</p>
       <div class="field-grid">
         <label class="field"><span>姓名</span><input id="cps-name" type="text" placeholder="张三" /></label>
         <label class="field"><span>一句话定位</span><input id="cps-headline" type="text" placeholder="5 年后端工程师" /></label>
         <label class="field field-span2"><span>个人简介</span><textarea id="cps-summary" rows="3" placeholder="用 2-3 句话概括核心竞争力。"></textarea></label>
       </div>
       <div class="action-bar">
-        <button class="btn btn-primary" type="button" id="btn-chat-profile-save">保存修改</button>
-        <button class="btn btn-ghost" type="button" id="btn-chat-profile-close">关闭</button>
+        <button class="btn btn-primary" type="button" id="btn-chat-profile-save">保存本岗位微调</button>
+        <button class="btn btn-ghost" type="button" id="btn-chat-profile-close">取消</button>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost btn-sm" type="button" id="btn-chat-profile-goto-global">去 01 资料修改完整档案 →</button>
       </div>
     </form>
   </dialog>
@@ -568,6 +570,6 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script type="module" src="/static/js/app.js?v=12"></script>
+  <script type="module" src="/static/js/app.js?v=13"></script>
 </body>
 </html>
