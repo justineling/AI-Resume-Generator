@@ -26,6 +26,53 @@ let pendingResumeText = "";
 const ACTIVE_STATES = new Set(["queued", "running"]);
 const DEFAULT_TITLE = "新对话";   // 后端新建对话的默认标题，回填时视为「空」
 const COLLAPSE_AT = 480;          // 超过该字符数的气泡默认折叠
+const CHAT_DRAFT_PREFIX = "arg.chat.draft.";
+
+// 准备问答期间的取消控制器与计时器（允许在 15-30s 的问答准备中随时取消）
+let ivAbortCtrl = null;
+let ivStartMs = 0;
+let ivPrepTimer = null;
+
+function chatDraftKey(id) {
+  return id ? `${CHAT_DRAFT_PREFIX}${id}` : "";
+}
+
+function saveChatDraft(id) {
+  if (!id) return;
+  const title = $("#ws-title-input").value.trim();
+  const req = $("#ws-input").value;
+  const dirty = title !== savedTitle || req.trim() !== savedReq.trim();
+  try {
+    if (!dirty) {
+      localStorage.removeItem(chatDraftKey(id));
+      return;
+    }
+    localStorage.setItem(chatDraftKey(id), JSON.stringify({
+      title, req, baseTitle: savedTitle, baseReq: savedReq,
+    }));
+  } catch { /* 隐私模式忽略 */ }
+}
+
+function readChatDraft(id, baseTitle, baseReq) {
+  if (!id) return null;
+  try {
+    const raw = localStorage.getItem(chatDraftKey(id));
+    if (!raw) return null;
+    const d = JSON.parse(raw);
+    if (!d || d.baseTitle !== baseTitle || d.baseReq !== baseReq) return null;
+    if (d.title === baseTitle && String(d.req || "").trim() === String(baseReq || "").trim()) return null;
+    return d;
+  } catch {
+    return null;
+  }
+}
+
+function clearChatDraft(id) {
+  if (!id) return;
+  try {
+    localStorage.removeItem(chatDraftKey(id));
+  } catch { /* 忽略 */ }
+}
 
 // --------------------------------------------------------------------------- //
 // 初始化
@@ -106,11 +153,14 @@ export function initChat({ openResume, switchView: switchTo }) {
     if (currentChat && currentChat.resume_id && onOpenResume) onOpenResume(currentChat.resume_id);
   });
 
-  // composer 两个输入框：变化时刷新按钮可用态；Ctrl/Cmd+Enter 直接生成
+  // composer 两个输入框：变化时刷新按钮可用态并暂存草稿；Ctrl/Cmd+Enter 直接生成
   const titleInput = $("#ws-title-input");
   const reqInput = $("#ws-input");
   for (const node of [titleInput, reqInput]) {
-    node.addEventListener("input", updateComposerState);
+    node.addEventListener("input", () => {
+      updateComposerState();
+      if (currentId && !creatingChat) saveChatDraft(currentId);
+    });
     node.addEventListener("keydown", (ev) => {
       if (ev.isComposing) return;   // 中文输入法组合中不触发
       if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
@@ -123,12 +173,16 @@ export function initChat({ openResume, switchView: switchTo }) {
   // 粘贴岗位要求后：若职位名称为空，用本地启发式猜一个职位名回填（可留空，不硬填）
   reqInput.addEventListener("paste", () => {
     window.setTimeout(() => {
-      if (titleInput.value.trim()) return;
+      if (titleInput.value.trim()) {
+        if (currentId) saveChatDraft(currentId);
+        return;
+      }
       const guess = guessJobTitle(reqInput.value);
       if (guess) {
         titleInput.value = guess;
         updateComposerState();
       }
+      if (currentId) saveChatDraft(currentId);
     }, 0);
   });
 
@@ -212,12 +266,8 @@ async function onListClick(ev) {
   if (!item) return;
   const id = Number(item.dataset.id);
   if (id === currentId) return;
-  // 切换对话时若 composer 有未保存内容，先确认，避免静默丢弃
-  if (composerDirty() && !(await confirmDialog({
-        title: "切换对话",
-        message: "当前对话的「职位名称 / 岗位要求」有未保存修改，切换后将丢弃。是否继续？",
-        confirmText: "丢弃并切换", danger: false,
-      }))) return;
+  // 切换既有对话前自动暂存当前对话未提交草稿，零打扰零丢失
+  if (currentId) saveChatDraft(currentId);
   openChat(id);
 }
 
@@ -245,8 +295,14 @@ export async function openChat(id, opts = {}) {
     const userTyping = creatingChat
       && ($("#ws-title-input").value.trim() || $("#ws-input").value.trim());
     if ((!opts.silent || !dirty) && !userTyping) {
-      $("#ws-title-input").value = savedTitle;
-      $("#ws-input").value = savedReq;
+      const draft = readChatDraft(id, savedTitle, savedReq);
+      if (draft) {
+        $("#ws-title-input").value = draft.title || "";
+        $("#ws-input").value = draft.req || "";
+      } else {
+        $("#ws-title-input").value = savedTitle;
+        $("#ws-input").value = savedReq;
+      }
     }
     updateComposerState();
     renderHead();
@@ -541,22 +597,60 @@ async function generateChat() {
       upsertMessage(msg);
       renderStream();
     }
+    clearChatDraft(currentId);
   } catch (err) {
     finishBusy();
     reportGenerateError(err, status);
     return;
   }
 
-  // 2) 生成前先问「岗位需要但资料缺依据」的点
+  // 2) 生成前先问「岗位需要但资料缺依据」的点（显示阶段进度条并支持随时取消）
   btn.textContent = "准备问答…";
+  ivAbortCtrl = new AbortController();
+  ivStartMs = Date.now();
+  const stopPrepProgress = () => {
+    if (ivPrepTimer) { clearInterval(ivPrepTimer); ivPrepTimer = null; }
+    ivAbortCtrl = null;
+    ivStartMs = 0;
+    if (currentChat) {
+      $("#btn-chat-cancel").hidden = !ACTIVE_STATES.has(currentChat.status);
+      updateProgress(currentChat);
+    }
+  };
+  const paintPrepProgress = () => {
+    const sec = Math.max(0, Math.round((Date.now() - ivStartMs) / 1000));
+    const box = $("#ws-progress");
+    box.hidden = false;
+    box.dataset.status = "running";
+    $("#ws-progress-fill").style.width = "18%";
+    const stage = $("#ws-stage");
+    stage.classList.remove("is-error");
+    stage.textContent = `准备问答 · 正在分析岗位要求并检查资料缺口 · 已用时 ${sec}s`;
+    status.classList.add("is-busy");
+    status.classList.remove("is-error");
+    status.textContent = `分析岗位并匹配缺口 · 已用时 ${sec}s`;
+    $("#btn-chat-cancel").hidden = false;
+  };
+  paintPrepProgress();
+  ivPrepTimer = setInterval(paintPrepProgress, 1000);
+
   let iv;
   try {
-    iv = await api.chatInterview(currentId);
+    iv = await api.chatInterview(currentId, { signal: ivAbortCtrl.signal });
   } catch (err) {
+    const aborted = err && err.name === "AbortError";
+    stopPrepProgress();
     finishBusy();
-    reportGenerateError(err, status);
+    if (aborted) {
+      status.classList.remove("is-busy", "is-error");
+      status.textContent = "已取消准备问答。";
+      toast("已取消准备问答", "warn");
+    } else {
+      reportGenerateError(err, status);
+    }
     return;
   }
+  stopPrepProgress();
 
   const questions = (iv && Array.isArray(iv.questions)) ? iv.questions : [];
   const gaps = (iv && Array.isArray(iv.gaps)) ? iv.gaps : [];
@@ -576,6 +670,7 @@ async function generateChat() {
     questions,
     gaps,
     skipLabel: "跳过，直接生成",
+    draftKey: `chat:${currentId}`,
     onSubmit: (answers) => submitInterview(answers, btn, status, finishBusy),
     onSkip: () => submitInterview([], btn, status, finishBusy),
     // Esc / 关闭：取消本次生成，恢复按钮（用户可稍后再点「生成简历」）
@@ -641,6 +736,10 @@ function reportGenerateError(err, status) {
 }
 
 async function cancelChat() {
+  if (ivAbortCtrl) {
+    ivAbortCtrl.abort();
+    return;
+  }
   if (!currentId) return;
   const btn = $("#btn-chat-cancel");
   btn.disabled = true;
@@ -692,6 +791,7 @@ async function deleteChat() {
   try {
     const removedId = currentChat.id;
     await api.deleteChat(removedId);
+    clearChatDraft(removedId);
     toast(`已删除「${label}」`, "ok");
     chats.delete(removedId);
     currentId = null;
@@ -722,6 +822,41 @@ async function openProfileDialog() {
   $("#cps-name").value = snap.name || "";
   $("#cps-headline").value = snap.headline || "";
   $("#cps-summary").value = snap.summary || "";
+
+  const box = $("#cps-supplements");
+  const list = $("#cps-supplements-list");
+  if (box && list) {
+    list.innerHTML = "";
+    const nExp = (snap.experiences || []).length;
+    const nSkill = (snap.skills || []).length;
+    const nProj = (snap.projects || []).length;
+    list.appendChild(el("li", {
+      text: `当前本岗位资料包含：${nExp} 段工作经历 · ${nSkill} 项技能 · ${nProj} 个项目`,
+    }));
+    const layers = snap.extra && snap.extra._cache_layers;
+    const supps = (layers && Array.isArray(layers.supplements)) ? layers.supplements : [];
+    for (const sp of supps) {
+      if (sp.kind === "interview_llm" && sp.delta) {
+        const d = sp.delta;
+        const added = [
+          d.summary_append ? "个人概述补充" : "",
+          (d.achievements || []).length ? `${d.achievements.length} 条经历亮点` : "",
+          (d.skill_notes || []).length ? `${d.skill_notes.length} 条技能深度` : "",
+          (d.projects_append || []).length ? `${d.projects_append.length} 个项目` : "",
+        ].filter(Boolean);
+        if (added.length) list.appendChild(el("li", { text: `AI 问答补充：${added.join("、")}` }));
+      } else if (sp.kind === "interview_answers" && Array.isArray(sp.answers)) {
+        list.appendChild(el("li", { text: `AI 问答补充：${sp.answers.length} 条回答` }));
+      } else if (sp.kind === "workspace_import") {
+        list.appendChild(el("li", { text: "已通过工作区粘贴简历原文增补资料" }));
+      }
+    }
+    const guidanceCount = messages.filter((m) => m.kind === "guidance").length;
+    if (!supps.length && guidanceCount) {
+      list.appendChild(el("li", { text: `含 ${guidanceCount} 次生成前 AI 问答补充` }));
+    }
+    box.hidden = false;
+  }
   $("#chat-profile-dialog").showModal();
 }
 

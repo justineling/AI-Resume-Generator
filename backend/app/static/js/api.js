@@ -59,7 +59,7 @@ export const api = {
   retryChat: (id) => api.post(`/api/chats/${id}/retry`),
   getCoverage: (id) => api.get(`/api/chats/${id}/coverage`),
   // 生成前的 AI 问答（岗位需要但资料缺依据的点）
-  chatInterview: (id) => api.post(`/api/chats/${id}/interview`, {}),
+  chatInterview: (id, opts) => api.post(`/api/chats/${id}/interview`, {}, opts),
   chatInterviewSubmit: (id, answers, autoGenerate = true) =>
     api.post(`/api/chats/${id}/interview/submit`, { answers, auto_generate: !!autoGenerate }),
 

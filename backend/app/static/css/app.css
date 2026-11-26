@@ -1179,3 +1179,10 @@ input[readonly]:focus { border-color: var(--rule-strong); background: var(--surf
 /* 次要字段（职位名称）：弱化视觉，让「岗位要求」保持主视觉 */
 .field-secondary > span { color: var(--muted); font-size: 10.5px; }
 .field-secondary input { font-size: 12.5px; background: var(--surface); border-color: var(--rule); }
+
+.cps-supplements {
+  margin-top: 12px; border: 1px solid var(--rule); background: var(--tint-soft); padding: 8px 11px;
+}
+.cps-supplements summary { cursor: pointer; font-size: 12px; color: var(--signal); }
+.cps-supplements ul { margin: 6px 0 0; padding-left: 18px; font-size: 12px; color: var(--fg-dim); }
+.ri-mode-row { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 12px; }

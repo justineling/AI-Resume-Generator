@@ -1,11 +1,59 @@
 // AI 问答（flashcard）弹窗：资料页与工作区共用同一套交互。
-// 回答存在前端 state 里，来回切卡不丢；允许部分填 / 全空提交。
-import { $, el } from "./ui.js";
+// 回答同时写入前端 state 与 localStorage 草稿：来回切卡、误按 Esc 均不丢已填回答；允许部分填 / 全空提交。
+import { $, el, toast } from "./ui.js";
+
+const IV_DRAFT_PREFIX = "arg.iv.draft.";
 
 let dlg = null;
 let bound = false;
 let busy = false;
-let st = null; // 当前会话：{ questions, answers[], index, onSubmit, onSkip, onCancel }
+let st = null; // 当前会话：{ questions, answers[], index, draftKey, onSubmit, onSkip, onCancel }
+
+function draftStorageKey(draftKey) {
+  return draftKey ? `${IV_DRAFT_PREFIX}${draftKey}` : "";
+}
+
+function saveDraft() {
+  if (!st || !st.draftKey) return;
+  try {
+    const hasAny = st.answers.some((a) => String(a || "").trim());
+    const key = draftStorageKey(st.draftKey);
+    if (!hasAny) {
+      localStorage.removeItem(key);
+      return;
+    }
+    localStorage.setItem(key, JSON.stringify({
+      qSigs: st.questions.map((q) => q.question || ""),
+      answers: st.answers,
+      index: st.index,
+    }));
+  } catch { /* 隐私模式忽略 */ }
+}
+
+function loadDraft(draftKey, questions) {
+  if (!draftKey) return null;
+  try {
+    const raw = localStorage.getItem(draftStorageKey(draftKey));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.answers) || !Array.isArray(parsed.qSigs)) return null;
+    const curSigs = questions.map((q) => q.question || "");
+    if (parsed.qSigs.length !== curSigs.length || !parsed.qSigs.every((s, i) => s === curSigs[i])) {
+      return null;
+    }
+    if (!parsed.answers.some((a) => String(a || "").trim())) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function clearDraft(draftKey) {
+  if (!draftKey) return;
+  try {
+    localStorage.removeItem(draftStorageKey(draftKey));
+  } catch { /* 忽略 */ }
+}
 
 function bind() {
   if (bound) return;
@@ -15,18 +63,23 @@ function bind() {
   $("#iv-prev").addEventListener("click", () => go(st.index - 1));
   $("#iv-next").addEventListener("click", () => go(st.index + 1));
   $("#iv-skip-card").addEventListener("click", skipCard);
-  $("#iv-submit").addEventListener("click", () => run(st.onSubmit, [collect()]));
-  $("#iv-skip-all").addEventListener("click", () => run(st.onSkip, []));
+  $("#iv-submit").addEventListener("click", () => run(st.onSubmit, [collect()], { clear: true }));
+  $("#iv-skip-all").addEventListener("click", () => run(st.onSkip, [], { clear: true }));
   $("#iv-answer").addEventListener("input", () => {
     if (!st) return;
     st.answers[st.index] = $("#iv-answer").value;
+    saveDraft();
     renderDots(); // 圆点即时反映「已作答」
   });
-  // Esc = 取消：只关闭弹窗并让调用方收尾，**不提交、不生成**
-  // （「跳过，直接生成」是独立的显式按钮，语义不同，不要混用）
+  // Esc = 取消：若有已填回答先暂存草稿再关闭（不阻塞，也不丢内容）
   dlg.addEventListener("cancel", (ev) => {
     ev.preventDefault();
-    run(st.onCancel, []);
+    const hasAnswers = !!(st && st.answers.some((a) => String(a || "").trim()));
+    if (hasAnswers) {
+      saveDraft();
+      toast("已暂存已填回答，下次打开可继续填写", "ok", 4000);
+    }
+    run(st ? st.onCancel : null, [], { clear: false });
   });
 }
 
@@ -47,10 +100,13 @@ export function openInterview(opts) {
   const questions = Array.isArray(opts.questions) ? opts.questions.slice() : [];
   if (!questions.length) return; // 没有问题就不弹
 
+  const draftKey = opts.draftKey || "";
+  const draft = loadDraft(draftKey, questions);
   st = {
     questions,
-    answers: new Array(questions.length).fill(""),
-    index: 0,
+    answers: draft ? draft.answers.slice() : new Array(questions.length).fill(""),
+    index: draft ? Math.max(0, Math.min(questions.length - 1, Number(draft.index) || 0)) : 0,
+    draftKey,
     onSubmit: opts.onSubmit || null,
     onSkip: opts.onSkip || null,
     onCancel: opts.onCancel || null,
@@ -64,6 +120,9 @@ export function openInterview(opts) {
   renderDots();
 
   dlg.showModal();
+  if (draft) {
+    toast("已恢复上次未提交的回答，可继续填写", "warn", 4000);
+  }
   const ta = $("#iv-answer");
   if (ta) ta.focus();
 }
@@ -77,12 +136,14 @@ function setBusy(on) {
   $("#iv-submit").textContent = on ? "提交中…" : "确认提交";
 }
 
-// 执行回调；成功即关闭，失败则保持弹窗打开（回调负责 toast）
-async function run(fn, args) {
+// 执行回调；成功即关闭（并按需清草稿），失败则保持弹窗打开（回调负责 toast）
+async function run(fn, args, { clear = false } = {}) {
   if (busy || !st) return;
+  const dk = st.draftKey;
   setBusy(true);
   try {
     if (fn) await fn(...args);
+    if (clear) clearDraft(dk);
     close();
   } catch {
     /* 保持打开以便重试 */
@@ -165,11 +226,12 @@ function go(i) {
   if (ta) ta.focus();
 }
 
-// 跳过这张：清空当前卡的回答并前进
+// 跳过这张：仅跳到下一张，绝不清空已写内容，避免误触丢失回答
 function skipCard() {
   if (busy || !st) return;
-  st.answers[st.index] = "";
-  renderDots();
-  if (st.index < st.questions.length - 1) go(st.index + 1);
-  else $("#iv-answer").value = "";
+  if (st.index < st.questions.length - 1) {
+    go(st.index + 1);
+  } else {
+    toast("已是最后一张，可直接点「确认提交」或跳过", "info", 2800);
+  }
 }
