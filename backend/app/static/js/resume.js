@@ -14,6 +14,7 @@ const THEMES = ["ark", "endfield", "exa", "corporate"];
 
 const RESUME_DRAFT_PREFIX = "arg.resume.draft.";
 const AUTOSAVE_DELAY_MS = 1200;
+const A4_GUIDE_KEY = "arg.resume.a4guides";
 
 let current = null;        // 当前简历对象
 let dirty = false;         // 所见即所得或源码存在未落库改动
@@ -22,6 +23,8 @@ let activeTab = "wysiwyg";
 let lastSavedHtml = "";    // 最近一次与服务端同步的 HTML，用于过滤无实际改动的按键事件
 let autoSaveTimer = null;
 let savingPromise = null;
+let showA4Guides = false;
+try { showA4Guides = localStorage.getItem(A4_GUIDE_KEY) === "1"; } catch { /* 忽略 */ }
 let layoutPick = { layout: "single-column", theme: "ark" };
 let openHandlerView = null;
 
@@ -111,6 +114,25 @@ export function initResume(switchView) {
   $("#btn-ai-run").addEventListener("click", runAIEdit);
   $("#btn-ai-undo").addEventListener("click", undoEdit);
   $("#btn-apply-layout").addEventListener("click", applyLayout);
+
+  const renameBtn = $("#btn-rename-resume");
+  if (renameBtn) renameBtn.addEventListener("click", renameResume);
+
+  const scopeSel = $("#ai-scope");
+  if (scopeSel) scopeSel.addEventListener("change", syncAiTargetVisibility);
+
+  const a4Btn = $("#btn-a4-guides");
+  if (a4Btn) {
+    a4Btn.classList.toggle("is-active", showA4Guides);
+    a4Btn.setAttribute("aria-pressed", String(showA4Guides));
+    a4Btn.addEventListener("click", toggleA4Guides);
+  }
+
+  $$("[data-fmt]").forEach((btn) => {
+    // 防止点击格式栏按钮抢走 iframe 选区焦点
+    btn.addEventListener("mousedown", (ev) => ev.preventDefault());
+    btn.addEventListener("click", () => execFormat(btn.dataset.fmt));
+  });
 
   // HTML 源码框编辑时实时标脏并自动保存草稿
   $("#source-area").addEventListener("input", () => {
@@ -240,6 +262,7 @@ export async function openResume(id) {
     }
 
     renderLayoutOptions();
+    renderSectionTargets(r);
     await renderAnalysis(r);
     await renderEditHistory(r.id);
     selectTab("wysiwyg");
@@ -250,11 +273,91 @@ export async function openResume(id) {
   }
 }
 
+function toggleA4Guides() {
+  showA4Guides = !showA4Guides;
+  try { localStorage.setItem(A4_GUIDE_KEY, showA4Guides ? "1" : "0"); } catch { /* 忽略 */ }
+  const btn = $("#btn-a4-guides");
+  if (btn) {
+    btn.classList.toggle("is-active", showA4Guides);
+    btn.setAttribute("aria-pressed", String(showA4Guides));
+  }
+  const doc = $("#editor-frame") && $("#editor-frame").contentDocument;
+  if (doc && doc.documentElement) {
+    doc.documentElement.classList.toggle("show-a4-guides", showA4Guides);
+  }
+}
+
+function execFormat(cmd) {
+  const frame = $("#editor-frame");
+  const doc = frame && frame.contentDocument;
+  if (!doc || !current) return;
+  try {
+    if (frame.contentWindow) frame.contentWindow.focus();
+    doc.execCommand(cmd, false, null);
+    const htmlNow = doc.body ? doc.body.innerHTML : "";
+    if (htmlNow !== lastSavedHtml) markDirty(htmlNow);
+  } catch { /* 忽略不支持的指令 */ }
+}
+
+async function renameResume() {
+  if (!current) return;
+  const wrap = $("#rs-title-edit-row");
+  const input = $("#rs-title-input");
+  const titleEl = $("#rs-title");
+  const btn = $("#btn-rename-resume");
+  if (!wrap || !input) return;
+  if (wrap.hidden) {
+    input.value = current.title || "";
+    titleEl.hidden = true;
+    btn.hidden = true;
+    wrap.hidden = false;
+    input.focus();
+    input.select();
+    const commit = async () => {
+      const next = input.value.trim();
+      wrap.hidden = true;
+      titleEl.hidden = false;
+      btn.hidden = false;
+      if (!next || next === current.title) return;
+      try {
+        const saved = await api.saveResume(current.id, { title: next });
+        current = { ...current, ...saved };
+        titleEl.textContent = saved.title || `简历 #${saved.id}`;
+        $("#rs-meta").textContent = `RESUME-${String(saved.id).padStart(4, "0")} · v${saved.version} · ${saved.theme} · ${fmtTime(saved.updated_at)}`;
+        await refreshResumes();
+        toast("已重命名简历", "ok");
+      } catch (err) {
+        toast(`重命名失败：${err.message}`, "err");
+      }
+    };
+    const cancel = () => {
+      wrap.hidden = true;
+      titleEl.hidden = false;
+      btn.hidden = false;
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); cleanup(); commit(); }
+      else if (ev.key === "Escape") { ev.preventDefault(); cleanup(); cancel(); }
+    };
+    const onBlur = () => { cleanup(); commit(); };
+    const cleanup = () => {
+      input.removeEventListener("keydown", onKey);
+      input.removeEventListener("blur", onBlur);
+    };
+    input.addEventListener("keydown", onKey);
+    input.addEventListener("blur", onBlur);
+  }
+}
+
 // --------------------------- 编辑器 --------------------------- //
 function setEditorHtml(fragment) {
   const frame = $("#editor-frame");
-  frame.srcdoc = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" />` +
-    `<style>html,body{margin:0;background:#ffffff;}</style></head><body>${fragment}</body></html>`;
+  // A4 参考线样式只注入到编辑框 <head> 里，getEditorHtml() 读取 doc.body.innerHTML 时不会带入 Saved HTML
+  const guideCss =
+    `html,body{margin:0;background:#ffffff;}` +
+    `html.show-a4-guides body{background-image:repeating-linear-gradient(to bottom,transparent 0,transparent calc(273mm - 1px),rgba(10,126,164,0.45) calc(273mm - 1px),rgba(10,126,164,0.45) 273mm);background-size:100% 273mm;}`;
+  frame.srcdoc = `<!doctype html><html lang="zh-CN"${showA4Guides ? ' class="show-a4-guides"' : ""}><head><meta charset="utf-8" />` +
+    `<style>${guideCss}</style></head><body>${fragment}</body></html>`;
   frame.onload = () => {
     const doc = frame.contentDocument;
     if (!doc) return;
@@ -502,6 +605,7 @@ async function runAIEdit() {
       setEditState(false);
       pushBubble("ai", res.summary || "已完成修改");
       toast("AI 已修改，可继续调整或保存", "ok");
+      renderSectionTargets(current);
       await renderEditHistory(current.id);
       await refreshResumes();
     }
@@ -516,6 +620,9 @@ async function runAIEdit() {
 
 async function undoEdit() {
   if (!current) return;
+  const btn = $("#btn-ai-undo");
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
   try {
     const res = await api.undoEdit(current.id);
     setEditorHtml(res.html);
@@ -528,11 +635,13 @@ async function undoEdit() {
     cancelAutoSaveTimer();
     $("#btn-save-resume").disabled = true;
     setEditState(false);
-    pushBubble("sys", "已回退到上一次编辑前");
-    toast("已回退", "ok");
+    pushBubble("sys", res.summary || "已回退到上一版本");
+    toast(res.summary || "已回退", "ok");
+    renderSectionTargets(current);
     await renderEditHistory(current.id);
   } catch (err) {
     toast(`回退失败：${err.message}`, "err");
+    await renderEditHistory(current.id);
   }
 }
 
@@ -547,15 +656,68 @@ function pushBubble(kind, text) {
   chat.scrollTop = chat.scrollHeight;
 }
 
+function syncAiTargetVisibility() {
+  const scope = $("#ai-scope");
+  const target = $("#ai-target");
+  if (!scope || !target) return;
+  const isSection = scope.value === "section";
+  target.hidden = !isSection;
+  target.disabled = !isSection || !target.options.length;
+}
+
+function renderSectionTargets(resume) {
+  const sel = $("#ai-target");
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = "";
+  const items = [];
+  const seen = new Set();
+  const sections = (resume && resume.spec && Array.isArray(resume.spec.sections))
+    ? resume.spec.sections
+    : [];
+  for (const s of sections) {
+    if (!s || !s.id || seen.has(s.id)) continue;
+    seen.add(s.id);
+    items.push({ id: String(s.id), title: String(s.title || s.id) });
+  }
+  if (!items.length) {
+    const doc = $("#editor-frame") && $("#editor-frame").contentDocument;
+    if (doc) {
+      doc.querySelectorAll("section[data-section-id]").forEach((sec) => {
+        const id = sec.getAttribute("data-section-id") || "";
+        const title = sec.getAttribute("data-section-title") || id;
+        if (id && !seen.has(id)) {
+          seen.add(id);
+          items.push({ id, title });
+        }
+      });
+    }
+  }
+  for (const it of items) {
+    sel.appendChild(el("option", { value: it.id, text: `${it.title} (${it.id})` }));
+  }
+  if (prev && items.some((it) => it.id === prev)) sel.value = prev;
+  syncAiTargetVisibility();
+}
+
 async function renderEditHistory(id) {
   try {
     const edits = await api.listEdits(id);
+    const undoBtn = $("#btn-ai-undo");
+    const undoable = edits.filter((e) => e.ok && !e.undone).length;
+    if (undoBtn) {
+      undoBtn.disabled = undoable === 0;
+      undoBtn.textContent = undoable > 0 ? `回退上一版（${undoable}）` : "回退上一版";
+    }
     const chat = $("#ai-chat");
     chat.querySelectorAll("[data-history]").forEach((n) => n.remove());
     if (!edits.length) return;
     const header = el("div", { class: "ai-bubble ai-bubble-sys", dataset: { history: "1" } }, [
       el("span", { class: "ai-meta", text: "历史" }),
-      document.createTextNode(`最近 ${edits.length} 次编辑：` + edits.slice(0, 5).map((e) => `${e.ok ? "✓" : "✗"} ${e.instruction}`).join("　|　")),
+      document.createTextNode(
+        `最近 ${edits.length} 次编辑（可回退 ${undoable} 步）：` +
+        edits.slice(0, 5).map((e) => `${e.ok ? (e.undone ? "↺" : "✓") : "✗"} ${e.instruction}`).join("　|　")
+      ),
     ]);
     chat.appendChild(header);
     chat.scrollTop = chat.scrollHeight;

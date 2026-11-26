@@ -36,6 +36,7 @@
 
 ### 编辑与自动保存
 
+- 编辑器顶栏提供轻量格式工具（加粗、斜体、项目符号列表、撤销、重做）与「A4 分页线」开关（参考线仅渲染在编辑框 `<head>` 样式中，不会污染导出或保存的 HTML）；标题栏支持点击「改名」直接重命名简历。
 - 编辑器里的实质改动（输入 / 粘贴 / 剪切）会把 `dirty` 置真，立即写入 `localStorage` 草稿（`arg.resume.draft.<id>`）并在停顿约 1.2 秒后**自动保存**到服务端；方向键等无实际内容变化的按键不会误触发。
 - 离开 `03 简历` 视图、切回其他标签页、编辑器失焦、点击左侧其他简历、或切换编辑 tab 时，都会立即 flush 自动保存，**不会因误点其他区域而恢复成旧版**；重复点击当前已打开且服务端版本未变的简历也不会重置编辑器。
 - 在「HTML 源码」tab 修改后直接切回「所见即所得」或其他 tab，也会自动把源码同步回编辑器并保存。
@@ -83,15 +84,15 @@
 |---|---|---|
 | 指令输入 | `#ai-instruction` | 如「把工作经历里的第三条改得更量化」「把技能章节移到最前面」「整体语气更简洁」 |
 | 范围 | `#ai-scope` | `whole`（整份简历）/ `section`（指定章节） |
-| 目标 | `#ai-target` | 选「指定章节」时填 section id（可选） |
+| 目标 | `#ai-target` | 选「指定章节」时自动显示下拉框，选项由当前简历 `spec.sections`（或 DOM `data-section-id`）动态生成 |
 | 执行修改 | `#btn-ai-run` | 期间变「修改中…」 |
-| 回退上一版 | `#btn-ai-undo` | 见下 |
+| 回退上一版 | `#btn-ai-undo` | 显示当前可连续回退步数（如 `回退上一版（3）`） |
 
-- 执行 → `POST /api/resumes/{id}/ai-edit`（`{instruction, scope, target, current_html}`，`current_html` 优先于库内未保存内容）→ 返回 `{ok, html, summary}`。
+- 执行 → `POST /api/resumes/{id}/ai-edit`（`{instruction, scope, target, current_html}`，`current_html` 优先于库内未保存内容）→ 返回 `{ok, html, summary, undo_steps}`。当 `scope="section"` 且命中目标章节时，后端只切片该 `<section>` 送入模型再写回，大幅节省 DeepSeek token。
 - 成功：编辑器与源码框同步成新 HTML，版本 +1，聊天区插入 AI 的改动说明；**模型返回的 HTML 入库前会先净化**（剥离脚本 / 事件处理器 / 危险协议，防存储型 XSS）。
 - 失败：插入错误气泡并保持原内容；失败也会记一条 `ok=false` 的编辑记录。
-- **每次编辑都写一条 `EditLog`**（指令、范围、成功与否、前后 HTML）。聊天区下方会显示「历史」：最近 N 次编辑，形如 `✓ 指令 | ✗ 指令`。
-- 「回退上一版」（`#btn-ai-undo`）→ `POST /api/resumes/{id}/undo`：把 HTML 还原成**最近一次成功编辑的 `before_html`**，版本 +1；没有可回退记录时返回 400「没有可回退的编辑记录」。
+- **每次编辑都写一条 `EditLog`**（含 `undone` 标记）。聊天区下方会显示「历史」：最近 N 次编辑及可回退步数。
+- 「回退上一版」（`#btn-ai-undo`）→ `POST /api/resumes/{id}/undo`：把最近一条 `ok=True && undone=False` 的编辑置为 `undone=True` 并还原其 `before_html`，**支持连续多步撤销**；没有可回退记录时返回 400。
 
 > 生成阶段的「再次生成」也会记一条 `instruction="重新生成"` 的 `EditLog`，所以刚重新生成过也可以用「回退上一版」救回旧内容。
 

@@ -4,7 +4,7 @@
 AI 二次编辑返回的 HTML 会被当作 HTML 处理（这是用户显式发起的编辑），
 但入库前一律先经 sanitize.sanitize_fragment() 净化（剥离脚本 / 事件处理器 / 危险协议），
 避免 /preview、/download 同源返回时形成存储型 XSS。
-每次编辑都记录 EditLog，支持一键回退到上一版。
+每次编辑都记录 EditLog，支持连续多步回退。
 """
 from __future__ import annotations
 
@@ -21,6 +21,17 @@ from ..sanitize import sanitize_fragment
 from ..schemas import AIEditIn, AIEditOut
 
 router = APIRouter(prefix="/api/resumes", tags=["ai-edit"])
+
+
+def _undoable_count(session: Session, resume_id: int) -> int:
+    rows = session.exec(
+        select(EditLog.id).where(
+            EditLog.resume_id == resume_id,
+            EditLog.ok == True,       # noqa: E712
+            EditLog.undone == False,  # noqa: E712
+        )
+    ).all()
+    return len(rows)
 
 
 @router.post("/{resume_id}/ai-edit", response_model=AIEditOut)
@@ -59,7 +70,7 @@ async def ai_edit(resume_id: int, payload: AIEditIn, session: Session = Depends(
             before_html=before_html, after_html="",
         ))
         session.commit()
-        return AIEditOut(ok=False, html=before_html, error=f"AI 编辑失败：{exc}")
+        return AIEditOut(ok=False, html=before_html, error=f"AI 编辑失败：{exc}", undo_steps=_undoable_count(session, resume_id))
 
     # 存储前净化：AI 返回的 HTML 可能含脚本 / 事件处理器，入库前必须剥离，
     # 否则 /preview、/download 同源返回时会形成存储型 XSS。
@@ -73,19 +84,19 @@ async def ai_edit(resume_id: int, payload: AIEditIn, session: Session = Depends(
     session.add(r)
     session.add(EditLog(
         resume_id=resume_id, instruction=instruction, scope=payload.scope,
-        target=payload.target, ok=True, before_html=before_html, after_html=new_html,
+        target=payload.target, ok=True, undone=False, before_html=before_html, after_html=new_html,
     ))
     session.commit()
-    return AIEditOut(ok=True, html=new_html, summary=summary)
+    return AIEditOut(ok=True, html=new_html, summary=summary, undo_steps=_undoable_count(session, resume_id))
 
 
 @router.get("/{resume_id}/edits")
 def list_edits(resume_id: int, session: Session = Depends(get_session)) -> list[dict]:
-    stmt = select(EditLog).where(EditLog.resume_id == resume_id).order_by(EditLog.created_at.desc()).limit(50)  # type: ignore[attr-defined]
+    stmt = select(EditLog).where(EditLog.resume_id == resume_id).order_by(EditLog.id.desc()).limit(50)  # type: ignore[attr-defined]
     return [
         {
             "id": e.id, "instruction": e.instruction, "scope": e.scope, "target": e.target,
-            "ok": e.ok, "error": e.error, "created_at": e.created_at,
+            "ok": e.ok, "undone": bool(e.undone), "error": e.error, "created_at": e.created_at,
         }
         for e in session.exec(stmt).all()
     ]
@@ -99,16 +110,19 @@ def undo_last_edit(resume_id: int, session: Session = Depends(get_session)) -> A
         raise HTTPException(404, "简历不存在")
     stmt = (
         select(EditLog)
-        .where(EditLog.resume_id == resume_id, EditLog.ok == True)  # noqa: E712
-        .order_by(EditLog.created_at.desc())  # type: ignore[attr-defined]
+        .where(EditLog.resume_id == resume_id, EditLog.ok == True, EditLog.undone == False)  # noqa: E712
+        .order_by(EditLog.id.desc())  # type: ignore[attr-defined]
         .limit(1)
     )
     last = session.exec(stmt).first()
     if not last:
         raise HTTPException(400, "没有可回退的编辑记录")
+    last.undone = True
     r.html = last.before_html or r.html
     r.version += 1
     r.updated_at = datetime.now()
+    session.add(last)
     session.add(r)
     session.commit()
-    return AIEditOut(ok=True, html=r.html, summary="已回退到上一次编辑前")
+    remaining = _undoable_count(session, resume_id)
+    return AIEditOut(ok=True, html=r.html, summary=f"已撤销「{last.instruction}」（还可回退 {remaining} 步）", undo_steps=remaining)

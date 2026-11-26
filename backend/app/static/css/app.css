@@ -640,8 +640,20 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 .studio-body { padding: 14px; flex: 1 1 auto; display: flex; flex-direction: column; }
 .tabpanel { display: none; flex: 1 1 auto; flex-direction: column; }
 .tabpanel.is-active { display: flex; }
-.wysiwyg-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; }
+.wysiwyg-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; flex-wrap: wrap; }
 .wysiwyg-bar .hint { margin: 0; }
+.wysiwyg-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.fmt-btn {
+  appearance: none; background: var(--tint-soft); border: 1px solid var(--rule);
+  color: var(--fg-dim); font-size: 11.5px; padding: 3px 8px; cursor: pointer;
+  font-family: var(--font-ui); min-height: 26px;
+  transition: all var(--t-direct) var(--ease);
+}
+.fmt-btn:hover { border-color: var(--rule-strong); color: var(--fg); background: var(--tint-hover); }
+.fmt-btn.is-active { border-color: var(--signal); color: var(--signal); background: var(--signal-tint-strong); }
+.studio-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.studio-title-edit input { width: 220px; padding: 4px 8px; font-size: 13px; }
+.btn-xs { padding: 2px 8px; font-size: 11px; min-height: 24px; }
 .edit-state { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.1em; color: var(--state); }
 .edit-state.is-dirty { color: var(--warn); }
 .editor-frame {

@@ -267,6 +267,7 @@ class AIEditOut(BaseModel):
     html: str
     summary: str = ""
     error: str = ""
+    undo_steps: Optional[int] = None   # 当前剩余可回退步数（可选，供前端直接刷新按钮计数）
 
 
 # ----------------------------- 设置 ----------------------------- #

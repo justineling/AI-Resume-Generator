@@ -147,6 +147,7 @@ class EditLog(SQLModel, table=True):
     scope: str = Field(default="whole")        # 合法取值 whole / section（schemas.EditScope）
     target: str = Field(default="")            # 局部编辑时的目标（如 section id）
     ok: bool = Field(default=True)
+    undone: bool = Field(default=False)        # 是否已被「回退上一版」撤销（支持连续多步撤销）
     error: str = Field(default="", sa_column=Column(Text))
     before_html: str = Field(default="", sa_column=Column(Text))
     after_html: str = Field(default="", sa_column=Column(Text))

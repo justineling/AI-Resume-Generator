@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light" />
   <title>AI RESUME GENERATOR / 岗位定制简历</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23080a0b'/%3E%3Crect x='6' y='14' width='4' height='12' fill='%2318d1ff' opacity='.55'/%3E%3Crect x='14' y='6' width='4' height='20' fill='%2318d1ff'/%3E%3Crect x='22' y='11' width='4' height='15' fill='%2318d1ff' opacity='.75'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/app.css?v=13" />
+  <link rel="stylesheet" href="/static/css/app.css?v=14" />
   <script>
     /* 在首帧之前套用已保存的颜色模式，避免先闪一下深色再切浅色 */
     (function () {
@@ -301,7 +301,13 @@
           <div class="studio-work" id="studio-work" hidden>
             <div class="studio-toolbar">
               <div class="studio-title">
-                <strong id="rs-title">—</strong>
+                <div class="studio-title-row">
+                  <strong id="rs-title">—</strong>
+                  <button class="btn btn-ghost btn-xs" type="button" id="btn-rename-resume" title="重命名简历">改名</button>
+                  <span id="rs-title-edit-row" class="studio-title-edit" hidden>
+                    <input id="rs-title-input" type="text" maxlength="80" aria-label="简历名称" />
+                  </span>
+                </div>
                 <span class="meta" id="rs-meta"></span>
               </div>
               <div class="tabs" role="tablist" aria-label="编辑模式">
@@ -322,7 +328,15 @@
             <div class="studio-body">
               <div class="tabpanel is-active" data-panel="wysiwyg">
                 <div class="wysiwyg-bar">
-                  <span class="hint">直接在下方文档里点击修改文字与顺序，改动会自动保存（也可按 Ctrl+S 手动保存）。</span>
+                  <div class="wysiwyg-tools" role="toolbar" aria-label="文本格式与辅助工具">
+                    <button class="fmt-btn" type="button" data-fmt="bold" title="加粗"><b>B</b></button>
+                    <button class="fmt-btn" type="button" data-fmt="italic" title="斜体"><i>I</i></button>
+                    <button class="fmt-btn" type="button" data-fmt="insertUnorderedList" title="项目符号列表">• 列表</button>
+                    <button class="fmt-btn" type="button" data-fmt="undo" title="撤销输入">↶</button>
+                    <button class="fmt-btn" type="button" data-fmt="redo" title="重做输入">↷</button>
+                    <button class="fmt-btn" type="button" id="btn-a4-guides" aria-pressed="false" title="显示 A4 打印分页参考线">A4 分页线</button>
+                  </div>
+                  <span class="hint">点击文档直接修改，会自动保存（也可 Ctrl+S）。</span>
                   <span class="spacer"></span>
                   <span class="edit-state" id="edit-state">已同步</span>
                 </div>
@@ -350,7 +364,7 @@
                         <option value="section">指定章节</option>
                       </select>
                     </label>
-                    <input id="ai-target" class="ai-target" type="text" placeholder="section id（可选）" />
+                    <select id="ai-target" class="ai-target" aria-label="目标章节" hidden></select>
                     <button class="btn btn-primary" type="button" id="btn-ai-run">执行修改</button>
                     <button class="btn btn-ghost" type="button" id="btn-ai-undo">回退上一版</button>
                   </div>
@@ -570,6 +584,6 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script type="module" src="/static/js/app.js?v=13"></script>
+  <script type="module" src="/static/js/app.js?v=14"></script>
 </body>
 </html>

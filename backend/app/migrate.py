@@ -239,6 +239,16 @@ def _migrate_jobtask_to_chat(conn: sqlite3.Connection) -> int:
 # --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
+def _migrate_editlog_schema(conn: sqlite3.Connection) -> None:
+    """为旧 editlog 表幂等补齐 undone 列（支持多步回退）。"""
+    if not _table_exists(conn, "editlog"):
+        return
+    cols = _columns(conn, "editlog")
+    if "undone" not in cols:
+        conn.execute("ALTER TABLE editlog ADD COLUMN undone BOOLEAN NOT NULL DEFAULT 0")
+        log.info("已为 editlog 表补齐 undone 列")
+
+
 def run(fresh: bool = False) -> None:
     """执行迁移。在 init_db() 末尾调用；也可 `python -m app.migrate`。"""
     db_path = _db_path()
@@ -260,6 +270,7 @@ def run(fresh: bool = False) -> None:
         conn.execute("PRAGMA foreign_keys=OFF")
         _migrate_resume_schema(conn)
         _migrate_jobtask_to_chat(conn)
+        _migrate_editlog_schema(conn)
     finally:
         conn.close()
 
