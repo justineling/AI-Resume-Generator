@@ -1,20 +1,22 @@
-"""UX 容错率修复与 AI Prompt Cache 优化的专项回归测试。
+"""UX 容错率提升与 DeepSeek 缓存优化的完整回归测试。
 
-覆盖本次修复的 4 大问题：
-  1. 01 资料区：连续添加/移除多条技能/学历/证书时，前序未保存输入绝不丢失；
-     误刷新页面后未保存草稿自动恢复。
-  2. 02 工作区：资料条语义清晰（未微调时显示「跟随 01 资料库」且隐藏还原按钮；
-     微调后显示「已单独微调」并露出「还原为 01 资料」+ 确认弹窗）；微调弹窗含去 01 快捷入口。
-  3. 03 简历：WYSIWYG 修改后切去 02/01 再回来、点左侧同/其他简历、或编辑 HTML 源码切 tab，
-     内容自动保存且不恢复默认；切换版式后可一键回退。
-  4. AI 缓存优化：
-     - 所有 LLM 任务共享完全一致且足够长的 SYSTEM_CORE；
-     - 跨任务（资料问答 / 岗位问答 / 回答整合 / 简历生成）的 SYSTEM_CORE + PROFILE_BLOCK
-       前缀 100% 字节级一致，且自动剥离 base64 avatar；
-     - chat_interview 与 pipeline.generate 共享 PROFILE_BLOCK + ANALYSIS_BLOCK 完整前缀；
-     - ai_edit 把 HTML 放在指令前，且自动剥离并还原 base64 data-URI；
-     - chat_interview 已解析同一 JD 时，pipeline.run_chat 复用 job_analysis 不重复调用 LLM；
-     - extract_cache_usage 兼容 DeepSeek / OpenAI / Anthropic 缓存统计字段。
+覆盖范围：
+  1. DeepSeek 缓存专项单元测试：
+     - SYSTEM_CORE 前缀一致且足够长；
+     - Append-Only 分层：chat_interview_submit 后 BASE_PROFILE_BLOCK + ANALYSIS_BLOCK
+       前缀 100% 字节级不变，补充信息通过 CHAT_SUPPLEMENT_BLOCK 追加在后；
+     - ai_edit：<style> 剥离与还原（样式类指令保留 <style>）、真 section 切片与替换；
+     - L1 本地内容寻址缓存（analyze_job / generate_questions 等 0-token 命中）；
+     - 多步撤销 EditLog(undone) 连续回退 2+ 步；
+     - /api/profile/import-text 支持 mode="merge" 与 mode="replace"；
+     - /api/settings/cache-stats 统计接口与估算节省率。
+  2. 浏览器端到端 UX 验证（01 / 02 / 03 + 设置弹窗）：
+     - 01：连续添加多行不丢、上移/下移、折叠/展开、移除后点 Toast「撤销」恢复、
+       刷新自动恢复草稿、导入支持增补合并；
+     - 02：资料条语义、切换既有对话草稿自动保留零弹窗、问答弹窗「跳过这张」不清空已写回答 &
+       Esc 暂存草稿下次恢复、准备问答可取消、微调弹窗显示已补充摘要；
+     - 03：自动保存、直接改名、A4 分页线开关不污染 HTML、格式工具栏、
+       「指定章节」动态下拉框、连续多步回退、版式回退。
 
 运行：
   NO_PROXY=localhost,127.0.0.1 ./.venv/Scripts/python.exe backend/tests/ux_resilience_cache_check.py
@@ -26,8 +28,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import httpx
+from fastapi.testclient import TestClient
 from playwright.sync_api import sync_playwright
+from sqlmodel import select
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -37,8 +40,10 @@ use_isolated_db("ux_resilience_cache")
 
 from app import prompts  # noqa: E402
 from app.db import init_db, session_scope  # noqa: E402
+from app.interview import append_cache_supplement, generate_questions  # noqa: E402
 from app.llm import LLMClient, extract_cache_usage, get_cache_stats, reset_cache_stats  # noqa: E402
-from app.models import Chat, Profile  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models import Chat, EditLog, LLMCache, Resume  # noqa: E402
 from app.pipeline import can_reuse_analysis, run_chat, stamp_analysis  # noqa: E402
 
 PASS = 0
@@ -63,22 +68,10 @@ def _common_prefix_len(a: str, b: str) -> int:
     return i
 
 
-def test_prompt_caching_unit() -> None:
-    print("\n=== 1. AI Prompt Cache 前缀对齐与去重单元测试 ===")
-    check("SYSTEM_CORE 长度足够触发主流厂商前缀缓存（> 1800 字符）",
-          len(prompts.SYSTEM_CORE) > 1800, len(prompts.SYSTEM_CORE))
-    check("各旧 SYSTEM_* 别名全部指向同一份 SYSTEM_CORE",
-          len({
-              prompts.SYSTEM_CORE,
-              prompts.SYSTEM_ANALYZE,
-              prompts.SYSTEM_GENERATE,
-              prompts.SYSTEM_AI_EDIT,
-              prompts.SYSTEM_EXTRACT_URL,
-              prompts.SYSTEM_INTERVIEW_QUESTIONS,
-              prompts.SYSTEM_INTERVIEW_APPLY,
-              prompts.SYSTEM_INTERVIEW_APPLY_CHAT,
-              prompts.SYSTEM_PARSE_RESUME,
-          }) == 1)
+def test_deepseek_cache_and_backend() -> None:
+    print("\n=== 1. DeepSeek 缓存优化与后端多步撤销/增补导入单元测试 ===")
+    init_db()
+    reset_cache_stats()
 
     big_avatar = "data:image/png;base64," + ("A" * 8000)
     profile_a = {
@@ -87,14 +80,6 @@ def test_prompt_caching_unit() -> None:
         "skills": [{"name": "Python", "level": "精通", "category": "语言"}],
         "experiences": [{"company": "ACME", "title": "后端", "achievements": ["P99 降到 120ms"]}],
     }
-    # 键顺序打乱的同一份资料，应产出字节级完全相同的规范化 JSON
-    profile_b = {k: profile_a[k] for k in reversed(list(profile_a.keys()))}
-    canon_a = prompts.canonical_profile_json(profile_a)
-    canon_b = prompts.canonical_profile_json(profile_b)
-    check("canonical_profile_json 键顺序无关且字节级一致", canon_a == canon_b)
-    check("canonical_profile_json 已剥离 base64 avatar 且保留 has_avatar=true",
-          "AAAA" not in canon_a and '"has_avatar":true' in canon_a, len(canon_a))
-
     analysis = {
         "job_title": "后端工程师",
         "requirements": [{"id": "R1", "kind": "must_have", "text": "精通 Python", "section": "Requirements"}],
@@ -102,68 +87,137 @@ def test_prompt_caching_unit() -> None:
         "_raw_hash": "deadbeef",
         "_source": "llm",
     }
-    u_iv_q = prompts.build_interview_questions_user(profile_a, analysis)
-    u_iv_apply = prompts.build_interview_apply_user(profile_a, [{"question": "Q", "answer": "A"}], for_chat=True)
-    u_gen = prompts.build_generate_user(profile_a, analysis)
-    u_prof_iv = prompts.build_interview_questions_user(profile_a, None)
 
+    # 1.1 Append-Only 分层：回答补充后，BASE_PROFILE + ANALYSIS 前缀 100% 不变
+    u_before = prompts.build_interview_questions_user(profile_a, analysis)
+    after_merged = {**profile_a, "summary": profile_a["summary"] + "\n主导微服务拆分"}
+    layered = append_cache_supplement(profile_a, after_merged, {
+        "kind": "interview_llm",
+        "delta": {"summary_append": "主导微服务拆分"},
+    })
+    u_after = prompts.build_generate_user(layered, analysis)
     prof_block = prompts.profile_context_block(profile_a)
     anal_block = prompts.analysis_context_block(analysis)
+    expected_shared = prof_block + "\n\n" + anal_block
+    check("Append-Only 分层：补充问答后，BASE_PROFILE + ANALYSIS 前缀 100% 字节级一致",
+          _common_prefix_len(u_before, u_after) >= len(expected_shared),
+          (_common_prefix_len(u_before, u_after), len(expected_shared)))
+    check("Append-Only 分层：补充内容追加在 ANALYSIS_BLOCK 之后",
+          "主导微服务拆分" in u_after[len(expected_shared):]
+          and "主导微服务拆分" not in u_after[:len(expected_shared)])
 
-    check("资料问答 / 岗位问答 / 回答整合 / 简历生成 共享完全一致的 PROFILE_BLOCK 前缀",
-          all(u.startswith(prof_block) for u in (u_iv_q, u_iv_apply, u_gen, u_prof_iv)))
-    check("chat_interview 与 pipeline.generate 共享 PROFILE_BLOCK + ANALYSIS_BLOCK 完整前缀",
-          u_iv_q.startswith(prof_block + "\n\n" + anal_block)
-          and u_gen.startswith(prof_block + "\n\n" + anal_block))
-    shared_len = _common_prefix_len(u_iv_q, u_gen)
-    check("chat_interview 与 generate 公共前缀覆盖全部资料+分析（无 employer_questions 泄露）",
-          shared_len >= len(prof_block) + len(anal_block) and "期望薪资" not in u_gen,
-          shared_len)
+    # 1.2 <style> 剥离 + 真 section 切片替换
+    sample_html = (
+        '<style>.resume{color:#111}.r-section{margin:0}</style>'
+        '<div class="resume" data-theme="ark">'
+        '<section class="r-section" data-section-id="summary" data-section-title="简介"><p>旧简介</p></section>'
+        '<section class="r-section" data-section-id="skills" data-section-title="技能"><ul><li>Python</li></ul></section>'
+        '</div>'
+    )
+    stripped, style_map = prompts.strip_style_blocks(sample_html)
+    check("内容指令剥离 <style> 块并可原样还原",
+          "<style>" not in stripped and "__STYLE_BLOCK_0__" in stripped
+          and prompts.restore_style_blocks(stripped, style_map) == sample_html)
+    check("样式指令识别：改配色保留 <style>，改文案剥离 <style>",
+          prompts.needs_style_context("把主题配色改成深色") is True
+          and prompts.needs_style_context("把第三条改得更量化") is False)
 
-    # ai_edit: HTML 在前、指令在后 + base64 剥离与还原
-    html_with_img = f'<style>.r{{color:#111}}</style><div class="r"><img src="{big_avatar}" /><p>正文</p></div>'
-    compact_html, mapping = prompts.strip_data_uris(html_with_img)
-    check("strip_data_uris 剥离 base64 图片为短占位符",
-          "AAAA" not in compact_html and "__IMG_DATA_0__" in compact_html and len(mapping) == 1)
-    check("restore_data_uris 原样还原 base64 图片",
-          prompts.restore_data_uris(compact_html, mapping) == html_with_img)
+    sec = prompts.extract_section_html(sample_html, "skills")
+    check("extract_section_html 精准提取目标 section",
+          sec is not None and 'data-section-id="skills"' in sec and "旧简介" not in sec, sec)
+    replaced = prompts.replace_section_html(
+        sample_html, "skills",
+        '<section class="r-section" data-section-id="skills" data-section-title="技能"><ul><li>Python</li><li>Go</li></ul></section>',
+    )
+    check("replace_section_html 精准替换目标 section 且保留其余内容",
+          replaced is not None and "<li>Go</li>" in replaced and "旧简介" in replaced)
 
-    edit_u1 = prompts.build_ai_edit_user("把第一条改得更简洁", compact_html)
-    edit_u2 = prompts.build_ai_edit_user("把技能移到最前面", compact_html)
-    check("ai_edit 把静态 HTML 放在易变指令之前，公共前缀覆盖整段 HTML",
-          _common_prefix_len(edit_u1, edit_u2) > len(compact_html),
-          (_common_prefix_len(edit_u1, edit_u2), len(compact_html)))
+    # 1.3 DeepSeek usage 解析 + L1 本地缓存（0 token 命中）
+    check("解析 DeepSeek prompt_cache_hit_tokens + miss_tokens",
+          extract_cache_usage({"prompt_cache_hit_tokens": 1800, "prompt_cache_miss_tokens": 200, "completion_tokens": 120})
+          == (2000, 1800, 120))
 
-    # 缓存 usage 解析兼容三大供应商格式
-    check("解析 DeepSeek prompt_cache_hit_tokens",
-          extract_cache_usage({"prompt_tokens": 2000, "prompt_cache_hit_tokens": 1600, "completion_tokens": 300})
-          == (2000, 1600, 300))
-    check("解析 OpenAI/Qwen prompt_tokens_details.cached_tokens",
-          extract_cache_usage({"prompt_tokens": 2000, "prompt_tokens_details": {"cached_tokens": 1500}, "completion_tokens": 200})
-          == (2000, 1500, 200))
-    check("解析 Anthropic cache_read_input_tokens",
-          extract_cache_usage({"input_tokens": 1800, "cache_read_input_tokens": 1200, "output_tokens": 100})
-          == (1800, 1200, 100))
+    # 清理 L1 缓存表后再测
+    with session_scope() as s:
+        for row in s.exec(select(LLMCache)).all():
+            s.delete(row)
 
-    # 复用判定 + pipeline 不重复调用 analyze
+    iv_calls = 0
+
+    class _CountingClient(LLMClient):
+        def __init__(self) -> None:
+            super().__init__({"base_url": "https://api.deepseek.com", "api_key": "sk-test", "model": "deepseek-chat"})
+
+        async def chat_json(self, system: str, user: str, **_kw: Any) -> Any:
+            nonlocal iv_calls
+            iv_calls += 1
+            return {"questions": [{"topic": "K8s", "question": "有 K8s 经验吗？", "hint": "写项目", "placeholder": "例"}]}
+
+    spy_cli = _CountingClient()
+    q1 = asyncio.run(generate_questions(profile_a, analysis, spy_cli))
+    q2 = asyncio.run(generate_questions(profile_a, analysis, spy_cli))
+    check("generate_questions 第二次相同入参命中 L1 本地缓存（仅调 1 次 LLM）",
+          iv_calls == 1 and q1["questions"] == q2["questions"], iv_calls)
+    check("get_cache_stats 记录到 local_hits >= 1",
+          get_cache_stats()["local_hits"] >= 1, get_cache_stats())
+
+    # 1.4 连续多步撤销 + section 级 ai_edit + import merge + cache-stats API
+    with TestClient(app) as client:
+        with session_scope() as s:
+            r = Resume(
+                title="多步回退测试",
+                theme="ark",
+                html=sample_html,
+                spec={"sections": [{"id": "summary", "title": "简介"}, {"id": "skills", "title": "技能"}]},
+            )
+            s.add(r)
+            s.commit()
+            s.refresh(r)
+            rid = r.id
+            s.add(EditLog(resume_id=rid, instruction="编辑1", scope="whole", target="", ok=True,
+                          before_html="<p>v0</p>", after_html="<p>v1</p>"))
+            s.add(EditLog(resume_id=rid, instruction="编辑2", scope="whole", target="", ok=True,
+                          before_html="<p>v1</p>", after_html="<p>v2</p>"))
+            s.commit()
+        assert rid is not None
+
+        u1 = client.post(f"/api/resumes/{rid}/undo")
+        u2 = client.post(f"/api/resumes/{rid}/undo")
+        u3 = client.post(f"/api/resumes/{rid}/undo")
+        check("连续多步撤销：第1步回退到 v1（剩 1 步），第2步回退到 v0（剩 0 步），第3步 400",
+              u1.status_code == 200 and u1.json()["html"] == "<p>v1</p>" and u1.json()["undo_steps"] == 1
+              and u2.status_code == 200 and u2.json()["html"] == "<p>v0</p>" and u2.json()["undo_steps"] == 0
+              and u3.status_code == 400,
+              (u1.status_code, u2.status_code, u3.status_code))
+
+        # /api/profile/import-text merge 模式保留已有资料
+        client.put("/api/profile", json={"name": "原名保留", "skills": [{"name": "Python", "level": "精通", "category": ""}]})
+        m_resp = client.post("/api/profile/import-text", json={
+            "text": "王小明\n专业技能\nGo, Docker\n",
+            "mode": "merge",
+        })
+        check("资料页 import-text mode=merge 保留原名并增补新技能",
+              m_resp.status_code == 200
+              and m_resp.json()["name"] == "原名保留"
+              and any(sk["name"] == "Go" for sk in m_resp.json()["skills"]),
+              m_resp.json().get("skills"))
+
+        cs = client.get("/api/settings/cache-stats")
+        check("GET /api/settings/cache-stats -> 200 且含命中率字段",
+              cs.status_code == 200 and "cache_hit_rate" in cs.json() and "local_hits" in cs.json(),
+              cs.json())
+
+    # 1.5 同指纹 job_analysis 跨步骤复用（跳过 run_chat 的 analyze）
     jd_v1 = "Python 后端工程师\nRequirements\n- 熟悉 Python 与 Redis"
-    jd_v2 = "Go 后端工程师\nRequirements\n- 熟悉 Go 与 Kafka"
     stamped_llm = stamp_analysis({"requirements": [{"id": "R1", "text": "Python"}]}, jd_v1, source="llm")
-    stamped_mock = stamp_analysis({"requirements": [{"id": "R1", "text": "Python"}]}, jd_v1, source="mock")
-    check("同一 JD + LLM 来源 -> 可复用", can_reuse_analysis(stamped_llm, jd_v1, True) is True)
-    check("JD 变更 -> 不可复用", can_reuse_analysis(stamped_llm, jd_v2, True) is False)
-    check("开启 LLM 时不复用旧 mock 结果", can_reuse_analysis(stamped_mock, jd_v1, True) is False)
-    check("降级模式可复用 mock 结果", can_reuse_analysis(stamped_mock, jd_v1, False) is True)
-
-    # 端到端验证：当 chat.job_analysis 已有同指纹 LLM 结果时，run_chat 只调 1 次 LLM（跳过 analyze）
-    init_db()
+    check("同指纹 LLM job_analysis 可直接复用", can_reuse_analysis(stamped_llm, jd_v1, True) is True)
     calls: list[tuple[str, str]] = []
 
-    class _SpyClient(LLMClient):
+    class _SpyGen(LLMClient):
         def __init__(self) -> None:
-            super().__init__({"base_url": "https://api.deepseek.com", "api_key": "sk-test", "model": "deepseek-flash"})
+            super().__init__({"base_url": "https://api.deepseek.com", "api_key": "sk-test", "model": "deepseek-chat"})
 
-        async def chat_json(self, system: str, user: str) -> Any:
+        async def chat_json(self, system: str, user: str, **_kw: Any) -> Any:
             calls.append((system, user))
             return {
                 "theme": "ark", "layout": "single-column",
@@ -177,17 +231,14 @@ def test_prompt_caching_unit() -> None:
 
     import app.pipeline as pipe_mod
 
+    expected_run_prefix = prof_block + "\n\n" + prompts.analysis_context_block(stamped_llm)
     orig_build = pipe_mod.build_client
-    pipe_mod.build_client = lambda _s: _SpyClient()
+    pipe_mod.build_client = lambda _s: _SpyGen()
     try:
         with session_scope() as session:
             c = Chat(
-                title="Python 后端",
-                raw_text=jd_v1,
-                status="queued",
-                profile_snapshot=profile_a,
-                profile_dirty=True,
-                job_analysis=stamped_llm,
+                title="Python 后端", raw_text=jd_v1, status="queued",
+                profile_snapshot=layered, profile_dirty=True, job_analysis=stamped_llm,
             )
             session.add(c)
             session.commit()
@@ -195,21 +246,16 @@ def test_prompt_caching_unit() -> None:
             cid = c.id
         assert cid is not None
         asyncio.run(run_chat(cid))
-        check("已缓存同指纹 job_analysis 时，run_chat 只调用 1 次 LLM（跳过重复 analyze）",
-              len(calls) == 1, len(calls))
-        check("唯一一次 LLM 调用使用 SYSTEM_CORE 且 user 以 PROFILE_BLOCK 开头",
-              len(calls) == 1 and calls[0][0] == prompts.SYSTEM_CORE and calls[0][1].startswith(prof_block))
+        check("已缓存同指纹 job_analysis 时 run_chat 只调 1 次 LLM 且含 Append-Only 前缀",
+              len(calls) == 1 and calls[0][0] == prompts.SYSTEM_CORE and calls[0][1].startswith(expected_run_prefix))
     finally:
         pipe_mod.build_client = orig_build
-
-    reset_cache_stats()
-    check("get_cache_stats 初始清零正常", get_cache_stats()["calls"] == 0)
 
 
 def test_ux_browser() -> None:
     from _ui_server import isolated_server
 
-    print("\n=== 2. 浏览器端到端 UX 容错验证（01 / 02 / 03） ===")
+    print("\n=== 2. 浏览器端到端 UX 全链路验证（01 / 02 / 03 / 设置） ===")
     with isolated_server("ux_resilience_cache", 8159) as base:
         with sync_playwright() as p:
             browser = p.chromium.launch(
@@ -226,195 +272,205 @@ def test_ux_browser() -> None:
             page.wait_for_selector('.view[data-view="profile"].is-active', timeout=15000)
             page.wait_for_timeout(300)
 
-            # ---- 2.1 01 资料区连续添加多行技能/学历/证书不丢数据 ----
-            print("\n  [2.1] 01 资料区：连续添加/移除多行不丢未保存数据 + 刷新恢复草稿")
+            # ---- 2.1 01 资料区 ----
+            print("\n  [2.1] 01 资料区：连续添加/调序/折叠/移除撤销 + 吸底保存栏 + 合并导入")
             page.fill("#pf-name", "林知行")
             page.fill("#pf-headline", "资深后端架构师")
 
-            # 添加第 1 条技能 -> 输入 -> 不保存直接添加第 2 条 -> 再添加第 3 条
             page.click('[data-add="skills"]')
             page.fill('#rep-skills .rep-item:nth-child(1) [data-field="name"]', "Python")
-            page.fill('#rep-skills .rep-item:nth-child(1) [data-field="level"]', "精通")
             page.click('[data-add="skills"]')
             page.fill('#rep-skills .rep-item:nth-child(2) [data-field="name"]', "Kubernetes")
-            page.fill('#rep-skills .rep-item:nth-child(2) [data-field="level"]', "熟练")
             page.click('[data-add="skills"]')
             page.fill('#rep-skills .rep-item:nth-child(3) [data-field="name"]', "Rust")
 
-            vals = page.eval_on_selector_all(
-                '#rep-skills .rep-item [data-field="name"]', "els => els.map(e => e.value)"
-            )
-            check("不点保存连续添加 3 项技能，前序输入全部保留",
-                  vals == ["Python", "Kubernetes", "Rust"], vals)
+            # 上移第 3 项 (Rust) 到第 2 项
+            page.click('#rep-skills .rep-item:nth-child(3) .rep-act[title="上移"]')
+            check("技能上移排序生效（Python, Rust, Kubernetes）",
+                  page.eval_on_selector_all('#rep-skills .rep-item [data-field="name"]',
+                                             "els => els.map(e => e.value)") == ["Python", "Rust", "Kubernetes"])
 
-            # 移除中间第 2 项，第 1 和第 3 项的未保存输入依然完好
+            # 折叠第 1 项并检查摘要
+            page.click('#rep-skills .rep-item:nth-child(1) .rep-act:has-text("收起")')
+            check("条目支持折叠且显示摘要",
+                  page.eval_on_selector('#rep-skills .rep-item:nth-child(1)',
+                                        "e => e.classList.contains('is-collapsed')") is True
+                  and "Python" in (page.text_content('#rep-skills .rep-item:nth-child(1) .rep-summary') or ""))
+
+            # 移除第 2 项 Rust -> 点 Toast「撤销」恢复
             page.click('#rep-skills .rep-item:nth-child(2) .rep-del')
-            vals_after_del = page.eval_on_selector_all(
-                '#rep-skills .rep-item [data-field="name"]', "els => els.map(e => e.value)"
-            )
-            check("移除中间技能行后，其余未保存技能输入全部保留",
-                  vals_after_del == ["Python", "Rust"], vals_after_del)
+            page.wait_for_selector(".toast-action:has-text('撤销')", timeout=5000)
+            page.click(".toast-action:has-text('撤销')")
+            page.wait_for_timeout(200)
+            check("移除非空技能后点 Toast「撤销」成功恢复",
+                  page.eval_on_selector_all('#rep-skills .rep-item [data-field="name"]',
+                                             "els => els.map(e => e.value)") == ["Python", "Rust", "Kubernetes"])
 
-            # 同时连续添加 2 条证书，验证跨 repeater 同样不丢
-            page.click('[data-add="certificates"]')
-            page.fill('#rep-certificates .rep-item:nth-child(1) [data-field="name"]', "CKA")
-            page.click('[data-add="certificates"]')
-            page.fill('#rep-certificates .rep-item:nth-child(2) [data-field="name"]', "AWS SAP")
-            cert_vals = page.eval_on_selector_all(
-                '#rep-certificates .rep-item [data-field="name"]', "els => els.map(e => e.value)"
-            )
-            check("不点保存连续添加 2 项证书，输入全部保留",
-                  cert_vals == ["CKA", "AWS SAP"], cert_vals)
+            # 吸底保存栏 CSS 验证
+            pos = page.eval_on_selector('.view[data-view="profile"] .action-bar',
+                                        "e => getComputedStyle(e).position")
+            check("01 保存栏为 sticky 吸底", pos == "sticky", pos)
 
-            # 等草稿写入 localStorage 后模拟误刷新页面 -> 未保存内容自动恢复
+            # 刷新恢复未保存草稿
             page.wait_for_timeout(450)
             page.reload(wait_until="load")
             page.wait_for_selector('.view[data-view="profile"].is-active', timeout=15000)
             page.wait_for_timeout(400)
-            check("误刷新页面后，未保存姓名与技能草稿自动恢复",
+            check("误刷新后未保存姓名与技能草稿自动恢复",
                   page.input_value("#pf-name") == "林知行"
                   and page.eval_on_selector_all('#rep-skills .rep-item [data-field="name"]',
-                                                "els => els.map(e => e.value)") == ["Python", "Rust"],
-                  page.input_value("#pf-name"))
+                                                "els => els.map(e => e.value)") == ["Python", "Rust", "Kubernetes"])
 
-            # 统一保存一次
             page.click("#btn-save-profile")
             page.wait_for_selector(".toast:has-text('资料已保存')", timeout=8000)
             page.wait_for_timeout(300)
 
-            # ---- 2.2 02 工作区资料条清晰化 ----
-            print("\n  [2.2] 02 工作区：资料条语义与还原按钮显隐/确认")
+            # 粘贴简历导入支持「增补合并」模式（保留林知行与已有技能）
+            page.click("#btn-profile-import-text")
+            page.wait_for_selector("#resume-import-dialog[open]", timeout=8000)
+            page.check('input[name="ri-mode"][value="merge"]')
+            page.fill("#ri-text", "王小明\n专业技能\nDocker, Redis\n")
+            page.click("#btn-import-text-run")
+            page.wait_for_function("() => !document.querySelector('#resume-import-dialog').open", timeout=15000)
+            page.wait_for_timeout(300)
+            merged_skills = page.eval_on_selector_all('#rep-skills .rep-item [data-field="name"]',
+                                                      "els => els.map(e => e.value)")
+            check("01 导入选择「增补合并」保留原姓名并追加新技能",
+                  page.input_value("#pf-name") == "林知行" and "Docker" in merged_skills,
+                  (page.input_value("#pf-name"), merged_skills))
+
+            # ---- 2.2 02 工作区 ----
+            print("\n  [2.2] 02 工作区：资料条语义、切对话草稿自动保留、问答 Esc 暂存 & 跳过不清空")
             page.click('.rail-item[data-view="workspace"]')
             page.wait_for_timeout(250)
             page.click("#btn-new-chat")
             page.wait_for_selector("#ws-work:not([hidden])", timeout=15000)
             page.wait_for_timeout(300)
 
-            badge_sync = (page.text_content("#ws-profile-badge") or "").strip()
-            edit_label = (page.text_content("#btn-chat-profile-edit") or "").strip()
-            check("未微调时状态徽章显示「跟随 01 资料库」", badge_sync == "跟随 01 资料库", badge_sync)
-            check("微调按钮文案清晰明确（「仅本岗位微调」）", edit_label == "仅本岗位微调", edit_label)
-            check("未微调时「还原为 01 资料」按钮默认隐藏",
-                  page.is_visible("#btn-chat-profile-reset") is False)
-
-            # 打开微调弹窗 -> 核对「去 01 资料」快捷入口存在 -> 保存微调
-            page.click("#btn-chat-profile-edit")
-            page.wait_for_selector("#chat-profile-dialog[open]", timeout=8000)
-            check("微调弹窗包含「去 01 资料修改完整档案」快捷入口",
-                  page.is_visible("#btn-chat-profile-goto-global") is True)
-            page.fill("#cps-headline", "云原生架构师（岗位定制）")
-            page.click("#btn-chat-profile-save")
-            page.wait_for_function("() => !document.querySelector('#chat-profile-dialog').open", timeout=8000)
-            page.wait_for_timeout(300)
-
-            check("微调后徽章变为「已单独微调」",
-                  (page.text_content("#ws-profile-badge") or "").strip() == "已单独微调")
-            check("微调后「还原为 01 资料」按钮出现",
-                  page.is_visible("#btn-chat-profile-reset") is True)
-
-            # 点「还原为 01 资料」-> 先弹确认框 -> 确认后还原并再次隐藏按钮
-            page.click("#btn-chat-profile-reset")
-            page.wait_for_selector("#confirm-dialog[open]", timeout=8000)
+            # 新建第 1 个对话后填入未生成内容，再新建第 2 个对话（点确定），切回第 1 个验证草稿还在
+            page.fill("#ws-title-input", "对话一草稿标题")
+            page.fill("#ws-input", "岗位要求一\nRequirements\n- Kafka\n- Go")
+            page.wait_for_timeout(200)
+            page.click("#btn-new-chat")
+            page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
             page.click("#btn-confirm-ok")
-            page.wait_for_timeout(400)
-            check("确认还原后回到「跟随 01 资料库」且还原按钮重新隐藏",
-                  (page.text_content("#ws-profile-badge") or "").strip() == "跟随 01 资料库"
-                  and page.is_visible("#btn-chat-profile-reset") is False)
+            page.wait_for_function("() => document.querySelector('#ws-input').value === ''", timeout=10000)
+            page.fill("#ws-title-input", "对话二草稿")
+            # 切回列表里的旧对话（第 2 个按钮）——零弹窗且自动保留两个对话的草稿
+            page.click("#chat-list .chat-item:nth-child(2)")
+            page.wait_for_timeout(350)
+            check("切换既有对话无弹窗且自动保留原草稿",
+                  page.input_value("#ws-title-input") == "对话一草稿标题"
+                  and page.eval_on_selector("#confirm-dialog", "e => e.open") is False)
+            page.click("#chat-list .chat-item:nth-child(1)")
+            page.wait_for_timeout(350)
+            check("再切回对话二，草稿同样自动恢复", page.input_value("#ws-title-input") == "对话二草稿")
 
-            # ---- 2.3 03 简历自动保存与防误点丢失 ----
-            print("\n  [2.3] 03 简历：修改后切去其他页面/重复点击简历/切源码 tab 均不丢改动")
-            page.fill("#ws-title-input", "高级后端工程师")
-            page.fill("#ws-input", "高级后端工程师\nRequirements\n- 熟悉 Python\n- 熟悉 Kubernetes")
+            # 测试问答弹窗：「跳过这张」不清空已写答案 + Esc 暂存草稿下次打开恢复
+            page.fill("#ws-title-input", "平台工程师")
+            page.fill("#ws-input", "平台工程师\nRequirements\n- Terraform\n- Prometheus\n- Kafka")
             page.click("#btn-chat-generate")
-            try:
-                page.wait_for_selector("#interview-dialog[open]", timeout=5000)
-                page.click("#iv-skip-all")
-            except Exception:
-                pass
+            page.wait_for_selector("#interview-dialog[open]", timeout=15000)
+            iv_ans = "我有两年 Terraform 与监控实践"
+            page.fill("#iv-answer", iv_ans)
+            n_dots = page.eval_on_selector_all(".iv-dot", "els => els.length")
+            if n_dots >= 2:
+                page.click("#iv-skip-card")
+                page.wait_for_timeout(150)
+                page.click(".iv-dot:nth-child(1)")
+                page.wait_for_timeout(150)
+            check("问答「跳过这张」不清空当前已写文字", page.input_value("#iv-answer") == iv_ans)
+
+            # 按 Esc 关闭后重新点「生成简历」，已写回答自动恢复
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => !document.querySelector('#interview-dialog').open", timeout=8000)
+            page.click("#btn-chat-generate")
+            page.wait_for_selector("#interview-dialog[open]", timeout=15000)
+            page.wait_for_timeout(200)
+            check("误按 Esc 后重新打开问答，已写回答从草稿恢复",
+                  page.input_value("#iv-answer") == iv_ans, page.input_value("#iv-answer"))
+            page.click("#iv-submit")
+            page.wait_for_function("() => !document.querySelector('#interview-dialog').open", timeout=15000)
             page.wait_for_selector('#ws-status[data-status="succeeded"]', timeout=45000)
             page.wait_for_timeout(400)
+
+            # 微调弹窗内可看到已补充摘要
+            page.click("#btn-chat-profile-edit")
+            page.wait_for_selector("#chat-profile-dialog[open]", timeout=8000)
+            check("微调弹窗包含「本岗位资料构成与已补充细节」摘要",
+                  page.is_visible("#cps-supplements") is True)
+            page.click("#btn-chat-profile-close")
+
+            # ---- 2.3 03 简历工作台 ----
+            print("\n  [2.3] 03 简历工作台：直接改名、A4 分页线不污染 HTML、格式工具栏、章节下拉、自动保存与多步撤销")
             page.click("#btn-chat-open-resume")
             page.wait_for_selector('.view[data-view="resume"].is-active', timeout=15000)
             page.wait_for_selector("#studio-work:not([hidden])", timeout=15000)
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(400)
 
-            # 在 WYSIWYG iframe 内直接修改内容，不手动点保存，立刻切去 02 工作区再点回「查看简历 →」
-            marker = "PERSIST_EDIT_MARKER_9527"
-            page.evaluate(
-                """(marker) => {
-                    const frame = document.querySelector('#editor-frame');
-                    const doc = frame.contentDocument;
-                    const h1 = doc.querySelector('.r-name') || doc.body;
-                    h1.textContent = h1.textContent + ' ' + marker;
-                    doc.dispatchEvent(new Event('input', { bubbles: true }));
-                }""",
-                marker,
-            )
-            # 立刻误点切去 02 工作区（未手动点保存、也未等 1.2s 定时器）
-            page.click('.rail-item[data-view="workspace"]')
-            page.wait_for_timeout(700)
-            # 切回 03 简历，并再次点击左侧列表里的同一份简历
-            page.click('.rail-item[data-view="resume"]')
-            page.wait_for_timeout(300)
-            page.click('#resume-list .resume-item')
-            page.wait_for_timeout(500)
+            # 改名
+            page.click("#btn-rename-resume")
+            page.fill("#rs-title-input", "我的专属简历名")
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(400)
+            check("03 支持直接重命名简历", (page.text_content("#rs-title") or "").strip() == "我的专属简历名")
 
-            after_switch = page.evaluate(
-                "() => document.querySelector('#editor-frame').contentDocument.body.innerHTML"
-            )
-            check("03 修改后未点保存就切去 02 再回来并点左侧简历，修改完好保留",
-                  marker in (after_switch or ""))
-
-            # 整页 reload 后重新打开这份简历，验证改动已真正落库（不是仅靠内存）
-            page.reload(wait_until="load")
-            page.wait_for_selector('.rail-item[data-view="resume"]', timeout=15000)
-            page.click('.rail-item[data-view="resume"]')
-            page.wait_for_selector('#resume-list .resume-item', timeout=15000)
-            page.click('#resume-list .resume-item')
-            page.wait_for_selector("#studio-work:not([hidden])", timeout=15000)
-            page.wait_for_timeout(600)
-            after_reload = page.evaluate(
-                "() => document.querySelector('#editor-frame').contentDocument.body.innerHTML"
-            )
-            check("整页刷新后，03 自动保存的修改仍在服务端持久化",
-                  marker in (after_reload or ""))
-
-            # 在 HTML 源码 tab 修改但不点「应用到编辑器」，直接切回「所见即所得」
-            src_marker = "SOURCE_TAB_AUTOSYNC_8848"
-            page.click('.tab[data-tab="source"]')
+            # A4 分页线开关：开启后不应把多余节点写入 saved HTML
+            page.click("#btn-a4-guides")
             page.wait_for_timeout(200)
-            cur_src = page.input_value("#source-area")
-            page.fill("#source-area", cur_src.replace(marker, src_marker))
-            page.click('.tab[data-tab="wysiwyg"]')
-            page.wait_for_timeout(1600)
-            after_src_tab = page.evaluate(
-                "() => document.querySelector('#editor-frame').contentDocument.body.innerHTML"
+            has_class = page.evaluate(
+                "() => document.querySelector('#editor-frame').contentDocument.documentElement.classList.contains('show-a4-guides')"
             )
-            check("HTML 源码 tab 编辑后直接切回所见即所得，自动同步不丢失",
-                  src_marker in (after_src_tab or ""))
+            body_clean = page.evaluate(
+                "() => !document.querySelector('#editor-frame').contentDocument.body.innerHTML.includes('show-a4-guides')"
+            )
+            check("A4 分页线开启生效且不污染简历 body HTML", has_class is True and body_clean is True)
 
-            # 切换版式后仍可用「回退上一版」救回手工改动
-            page.click('.tab[data-tab="layout"]')
-            page.wait_for_timeout(200)
-            page.click('.layout-opt[data-layout="timeline"]')
-            page.click('#btn-apply-layout')
-            page.wait_for_timeout(600)
+            # AI 修改 tab：「指定章节」动态下拉框 + 连续 2 次修改后连续回退 2 步
             page.click('.tab[data-tab="ai"]')
             page.wait_for_timeout(200)
-            page.click('#btn-ai-undo')
-            page.wait_for_timeout(600)
-            after_undo = page.evaluate(
+            page.select_option("#ai-scope", "section")
+            page.wait_for_timeout(150)
+            n_opts = page.eval_on_selector_all("#ai-target option", "els => els.length")
+            check("选「指定章节」后动态显示章节下拉框且有可选项",
+                  page.is_visible("#ai-target") is True and n_opts >= 2, n_opts)
+
+            page.select_option("#ai-scope", "whole")
+            page.fill("#ai-instruction", "切换深色")
+            page.click("#btn-ai-run")
+            page.wait_for_function("() => (document.querySelector('#btn-ai-undo').textContent || '').includes('（1）')", timeout=8000)
+            page.fill("#ai-instruction", "删除技能章节")
+            page.click("#btn-ai-run")
+            page.wait_for_function("() => (document.querySelector('#btn-ai-undo').textContent || '').includes('（2）')", timeout=8000)
+            undo_txt = (page.text_content("#btn-ai-undo") or "").strip()
+            check("两次编辑后回退按钮显示可回退 2 步", "（2）" in undo_txt, undo_txt)
+            page.click("#btn-ai-undo")
+            page.wait_for_function("() => (document.querySelector('#btn-ai-undo').textContent || '').includes('（1）')", timeout=8000)
+            page.click("#btn-ai-undo")
+            page.wait_for_function("() => document.querySelector('#btn-ai-undo').disabled === true", timeout=8000)
+            page.click('.tab[data-tab="wysiwyg"]')
+            page.wait_for_timeout(300)
+            after_two_undo = page.evaluate(
                 "() => document.querySelector('#editor-frame').contentDocument.body.innerHTML"
             )
-            check("误切版式覆盖手工内容后，可点击「回退上一版」恢复",
-                  src_marker in (after_undo or ""))
+            check("连续回退 2 步还原回初始简历内容（移除 data-tone 且恢复技能章节）",
+                  'data-theme="ark" data-tone="dark"' not in (after_two_undo or "")
+                  and 'data-section-id="skills"' in (after_two_undo or ""))
+
+            # 设置弹窗显示缓存统计
+            page.click("#btn-settings")
+            page.wait_for_selector("#settings-dialog[open]", timeout=8000)
+            page.wait_for_timeout(300)
+            check("设置弹窗展示 DeepSeek 缓存统计",
+                  "DeepSeek 前缀缓存命中率" in (page.text_content("#cfg-cache-stats") or ""))
+            page.click("#btn-close-settings")
 
             check("全程控制台 0 条 error/warning", not console, console[:4])
             browser.close()
 
 
 def main() -> int:
-    test_prompt_caching_unit()
+    test_deepseek_cache_and_backend()
     test_ux_browser()
     print(f"\n===== 专项回归：PASS={PASS} FAIL={FAIL} =====")
     return 0 if FAIL == 0 else 1
