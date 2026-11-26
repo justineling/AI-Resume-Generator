@@ -1,7 +1,8 @@
 // 后端 API 封装 + WebSocket 事件订阅
 
-async function request(method, url, body) {
+async function request(method, url, body, extra = {}) {
   const opts = { method, headers: {} };
+  if (extra && extra.signal) opts.signal = extra.signal;
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -21,16 +22,17 @@ async function request(method, url, body) {
 }
 
 export const api = {
-  get: (url) => request("GET", url),
-  post: (url, body) => request("POST", url, body),
-  put: (url, body) => request("PUT", url, body),
-  patch: (url, body) => request("PATCH", url, body),
-  del: (url) => request("DELETE", url),
+  get: (url, opts) => request("GET", url, undefined, opts),
+  post: (url, body, opts) => request("POST", url, body, opts),
+  put: (url, body, opts) => request("PUT", url, body, opts),
+  patch: (url, body, opts) => request("PATCH", url, body, opts),
+  del: (url, opts) => request("DELETE", url, undefined, opts),
 
   // 资料
   getProfile: () => api.get("/api/profile"),
   saveProfile: (p) => api.put("/api/profile", p),
-  importProfileText: (text) => api.post("/api/profile/import-text", { text }),
+  importProfileText: (text, mode = "replace") =>
+    api.post("/api/profile/import-text", { text, mode }),
   // AI 面试问答（flashcard）
   profileInterview: (focus) => api.post("/api/profile/interview", { focus: focus || "" }),
   profileInterviewApply: (answers, autoGenerate = false) =>

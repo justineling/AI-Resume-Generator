@@ -106,6 +106,7 @@ class ProfileImportTextIn(BaseModel):
     """粘贴简历原文 -> 让 LLM / 启发式解析成完整资料并写库。"""
 
     text: str = ""
+    mode: Literal["replace", "merge"] = "replace"   # replace=覆盖全部 / merge=增补合并
 
 
 # ----------------------------- Chat ----------------------------- #

@@ -506,15 +506,30 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
   display: flex; align-items: center; gap: 8px; margin-bottom: 9px;
 }
 .rep-index {
-  font-family: var(--font-mono); font-size: 9.5px; color: var(--signal); letter-spacing: 0.1em;
+  font-family: var(--font-mono); font-size: 9.5px; color: var(--signal); letter-spacing: 0.1em; flex: 0 0 auto;
 }
+.rep-summary {
+  font-size: 12px; color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  min-width: 0; flex: 1 1 auto;
+}
+.rep-actions { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.rep-act {
+  appearance: none; background: transparent; border: 1px solid var(--rule);
+  color: var(--muted); font-size: 11px; padding: 2px 7px; cursor: pointer;
+  font-family: var(--font-mono); letter-spacing: 0.04em;
+  transition: all var(--t-direct) var(--ease);
+}
+.rep-act:hover:not(:disabled) { border-color: var(--signal); color: var(--signal); }
+.rep-act:disabled { opacity: 0.35; cursor: not-allowed; }
 .rep-del {
-  margin-left: auto; appearance: none; background: transparent; border: 1px solid var(--rule);
+  appearance: none; background: transparent; border: 1px solid var(--rule);
   color: var(--muted); font-size: 11px; padding: 2px 8px; cursor: pointer;
   font-family: var(--font-mono); letter-spacing: 0.08em;
   transition: all var(--t-direct) var(--ease);
 }
 .rep-del:hover { border-color: var(--danger); color: var(--danger); }
+.rep-item.is-collapsed .rep-head { margin-bottom: 0; }
+.rep-item.is-collapsed .rep-grid { display: none; }
 .rep-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .rep-grid .field-block { grid-column: span 3; }
 
@@ -564,6 +579,11 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 .action-bar {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--rule);
+}
+.view[data-view="profile"] .action-bar {
+  position: sticky; bottom: 0; z-index: 10;
+  background: var(--surface); border-top: 1px solid var(--rule-strong);
+  padding: 12px 16px; margin-top: 16px;
 }
 .spacer { flex: 1 1 auto; }
 .hint { color: var(--muted); font-size: 11.5px; margin: 6px 0 0; }
@@ -788,11 +808,19 @@ input[readonly]:focus { border-color: var(--rule-strong); background: var(--surf
 /* ============================ Toast ============================ */
 .toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 200; }
 .toast {
+  display: flex; align-items: center; gap: 10px;
   border: 1px solid var(--rule-strong); border-left: 3px solid var(--signal);
   background: var(--panel-solid); color: var(--fg);
-  padding: 10px 14px; font-size: 12.5px; min-width: 220px; max-width: 380px;
+  padding: 10px 14px; font-size: 12.5px; min-width: 220px; max-width: 400px;
   animation: toast-in var(--t-direct) var(--ease);
 }
+.toast-msg { flex: 1 1 auto; min-width: 0; }
+.toast-action {
+  appearance: none; background: transparent; border: 1px solid var(--signal-dim);
+  color: var(--signal); font-family: var(--font-mono); font-size: 11px;
+  padding: 2px 8px; cursor: pointer; flex: 0 0 auto;
+}
+.toast-action:hover { border-color: var(--signal); background: var(--signal-tint-strong); }
 .toast.is-ok { border-left-color: var(--state); }
 .toast.is-err { border-left-color: var(--danger); }
 .toast.is-warn { border-left-color: var(--warn); }

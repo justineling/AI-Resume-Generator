@@ -518,8 +518,17 @@
         <span class="panel-code">PF-08 / IMPORT TEXT</span>
         <h2 id="ri-title">粘贴简历文本导入</h2>
       </header>
-      <p class="hint">把现有简历的全文（纯文本即可）粘贴到下面，系统会用 AI 解析成结构化资料并填入下方表单。
-        <strong>注意：这会覆盖当前资料表单内容。</strong></p>
+      <p class="hint">把现有简历的全文（纯文本即可）粘贴到下面，系统会用 AI 解析成结构化资料并填入下方表单。</p>
+      <div class="ri-mode-row" role="radiogroup" aria-label="导入方式">
+        <label class="check-inline">
+          <input type="radio" name="ri-mode" value="replace" checked />
+          <span>覆盖全部资料（清空原有内容，以解析结果为准）</span>
+        </label>
+        <label class="check-inline">
+          <input type="radio" name="ri-mode" value="merge" />
+          <span>增补合并（保留已有资料，仅填空缺并追加新条目）</span>
+        </label>
+      </div>
       <label class="field field-block">
         <span>简历原文</span>
         <textarea id="ri-text" rows="12" spellcheck="false"

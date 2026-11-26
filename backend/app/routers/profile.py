@@ -52,12 +52,12 @@ def update_profile(payload: ProfileIn, session: Session = Depends(get_session)) 
 async def import_profile_text(
     payload: ProfileImportTextIn, session: Session = Depends(get_session)
 ) -> Profile:
-    """粘贴简历原文 -> 解析成完整资料并**直接写库**（语义同 PUT /api/profile）。
+    """粘贴简历原文 -> 解析成结构化资料并写库（支持 replace 覆盖 / merge 增补合并）。
 
     有 API Key 时用 LLM 解析（只提取真实信息，绝不编造）；无 Key 时回落启发式，
     保证功能链路可用、不抛错。
     """
-    from ..profile_import import parse_profile_text
+    from ..profile_import import has_content, merge_profiles, parse_profile_text
 
     text = (payload.text or "").strip()
     if not text:
@@ -65,6 +65,10 @@ async def import_profile_text(
 
     data = await parse_profile_text(text, build_client(session))
     p = _get_or_create(session)
+    if payload.mode == "merge":
+        current = _profile_dict(p)
+        if has_content(current):
+            data = merge_profiles(current, data)
     valid = ProfileIn().model_dump().keys()
     for field, value in data.items():
         if field in valid:

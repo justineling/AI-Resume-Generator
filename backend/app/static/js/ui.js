@@ -22,15 +22,30 @@ export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 // --------------------------- Toast --------------------------- //
-export function toast(message, kind = "info", timeout = 3600) {
+export function toast(message, kind = "info", timeout = 3600, action = null) {
   const box = document.getElementById("toasts");
-  const node = el("div", { class: `toast is-${kind}`, text: message });
-  box.appendChild(node);
-  setTimeout(() => {
+  const children = [el("span", { class: "toast-msg", text: message })];
+  let dismissed = false;
+  let timer = null;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    if (timer) clearTimeout(timer);
     node.style.transition = "opacity 200ms";
     node.style.opacity = "0";
     setTimeout(() => node.remove(), 220);
-  }, timeout);
+  };
+  if (action && action.label && typeof action.onClick === "function") {
+    children.push(el("button", {
+      class: "toast-action", type: "button", text: action.label,
+      onclick: () => {
+        try { action.onClick(); } finally { dismiss(); }
+      },
+    }));
+  }
+  const node = el("div", { class: `toast is-${kind}` }, children);
+  box.appendChild(node);
+  timer = setTimeout(dismiss, timeout);
 }
 
 export function fmtTime(iso) {

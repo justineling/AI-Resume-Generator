@@ -255,6 +255,7 @@ async function runInterview() {
       questions,
       gaps: (out && out.gaps) || [],
       skipLabel: "暂不需要",
+      draftKey: "profile",
       onSubmit: async (answers) => {
         const saved = await api.profileInterviewApply(answers);
         serverUpdatedAt = saved.updated_at || "";
@@ -294,12 +295,14 @@ function setImportStatus(kind, message) {
 async function runResumeImport() {
   const text = $("#ri-text").value.trim();
   if (!text) { setImportStatus("err", "请先粘贴简历文本"); return; }
+  const modeNode = document.querySelector('input[name="ri-mode"]:checked');
+  const mode = modeNode ? modeNode.value : "replace";
   const btn = $("#btn-import-text-run");
   btn.disabled = true;
   btn.textContent = "解析中…";
   setImportStatus("pending", "正在解析简历文本…");
   try {
-    const saved = await api.importProfileText(text);
+    const saved = await api.importProfileText(text, mode);
     serverUpdatedAt = saved.updated_at || "";
     profileDirty = false;
     clearProfileDraft();
@@ -308,7 +311,8 @@ async function runResumeImport() {
     $("#resume-import-dialog").close();
     const nExp = (saved.experiences || []).length;
     const nSkill = (saved.skills || []).length;
-    toast(`已从简历文本导入 ${nExp} 段经历 / ${nSkill} 项技能`, "ok");
+    const modeLabel = mode === "merge" ? "增补合并后" : "导入后";
+    toast(`${modeLabel}共 ${nExp} 段经历 / ${nSkill} 项技能`, "ok");
   } catch (err) {
     setImportStatus("err", `解析失败：${err.message}`);
   } finally {
@@ -326,6 +330,24 @@ function emptyItem(name) {
 }
 
 // --------------------------- 渲染重复项 --------------------------- //
+const collapsedState = new Map(); // key: `${name}:${index}` -> boolean
+
+function itemSummary(item) {
+  const parts = [];
+  for (const k of ["company", "school", "name", "label", "title", "degree", "major", "level"]) {
+    const v = String(item[k] || "").trim();
+    if (v) parts.push(v);
+    if (parts.length >= 2) break;
+  }
+  return parts.join(" · ") || "未填写";
+}
+
+function itemHasContent(item) {
+  return Object.values(item || {}).some((v) =>
+    Array.isArray(v) ? v.some((x) => String(x || "").trim()) : Boolean(String(v || "").trim())
+  );
+}
+
 function renderRepeater(name) {
   const host = document.getElementById(`rep-${name}`);
   if (!host) return;
@@ -335,7 +357,7 @@ function renderRepeater(name) {
     host.appendChild(el("p", { class: "empty", text: "暂无，点击下方按钮添加。" }));
     return;
   }
-  items.forEach((item, index) => host.appendChild(repItem(name, item, index)));
+  items.forEach((item, index) => host.appendChild(repItem(name, item, index, items.length)));
 }
 
 // 追加一行：先同步当前 DOM 里的未保存输入到 state，再仅插入新行 DOM，
@@ -351,15 +373,30 @@ function appendRepeaterItem(name) {
   const emptyHint = host.querySelector(".empty");
   if (emptyHint) emptyHint.remove();
 
-  const node = repItem(name, fresh, current.length - 1);
-  host.appendChild(node);
+  // 更新旧最后一行的下移按钮状态
+  renderRepeater(name);
   markProfileDirty();
 
-  const firstInput = node.querySelector("input, textarea");
+  const last = host.querySelector(".rep-item:last-child");
+  const firstInput = last && last.querySelector("input, textarea");
   if (firstInput) firstInput.focus();
 }
 
-function repItem(name, item, index) {
+function moveRepeaterItem(name, index, delta) {
+  const current = collectRepeater(name);
+  const next = index + delta;
+  if (next < 0 || next >= current.length) return;
+  [current[index], current[next]] = [current[next], current[index]];
+  const cCur = !!collapsedState.get(`${name}:${index}`);
+  const cNext = !!collapsedState.get(`${name}:${next}`);
+  collapsedState.set(`${name}:${index}`, cNext);
+  collapsedState.set(`${name}:${next}`, cCur);
+  state[name] = current;
+  renderRepeater(name);
+  markProfileDirty();
+}
+
+function repItem(name, item, index, total = (state[name] || []).length) {
   const def = REPEATERS[name];
   const grid = el("div", { class: "rep-grid" });
   for (const f of def.fields) {
@@ -370,28 +407,80 @@ function repItem(name, item, index) {
     control.value = value;
     control.dataset.field = f.key;
     control.dataset.type = f.type || "text";
-    control.addEventListener("input", () => markProfileDirty());
+    control.addEventListener("input", () => {
+      markProfileDirty();
+      const preview = itemNode.querySelector(".rep-summary");
+      if (preview) {
+        const snapshot = {};
+        itemNode.querySelectorAll("[data-field]").forEach((inp) => {
+          snapshot[inp.dataset.field] = fromInputValue(inp.value, inp.dataset.type);
+        });
+        preview.textContent = itemSummary(snapshot);
+      }
+    });
     const wrap = el("label", { class: `field${f.block ? " field-block" : ""}` }, [
       el("span", { text: f.label }), control,
     ]);
     grid.appendChild(wrap);
   }
-  const itemNode = el("div", { class: "rep-item", dataset: { name, index } }, [
+  const collapsed = !!collapsedState.get(`${name}:${index}`);
+  const summarySpan = el("span", { class: "rep-summary", text: itemSummary(item) });
+  const collapseBtn = el("button", {
+    class: "rep-act", type: "button", text: collapsed ? "展开" : "收起",
+    onclick: () => {
+      const next = !itemNode.classList.contains("is-collapsed");
+      itemNode.classList.toggle("is-collapsed", next);
+      collapsedState.set(`${name}:${index}`, next);
+      collapseBtn.textContent = next ? "展开" : "收起";
+    },
+  });
+  const itemNode = el("div", {
+    class: `rep-item${collapsed ? " is-collapsed" : ""}`,
+    dataset: { name, index },
+  }, [
     el("div", { class: "rep-head" }, [
       el("span", { class: "rep-index", text: `${String(index + 1).padStart(2, "0")} / ${def.title}` }),
-      el("button", {
-        class: "rep-del", type: "button", text: "移除",
-        onclick: () => {
-          // 移除前先把所有行的当前 DOM 输入回收到 state，防止其他行的未保存输入丢失
-          const host = document.getElementById(`rep-${name}`);
-          const nodes = host ? Array.from(host.querySelectorAll(".rep-item")) : [];
-          const realIndex = nodes.indexOf(itemNode);
-          state[name] = collectRepeater(name);
-          if (realIndex >= 0) state[name].splice(realIndex, 1);
-          renderRepeater(name);
-          markProfileDirty();
-        },
-      }),
+      summarySpan,
+      el("div", { class: "rep-actions" }, [
+        el("button", {
+          class: "rep-act", type: "button", text: "↑", title: "上移",
+          disabled: index === 0,
+          onclick: () => moveRepeaterItem(name, index, -1),
+        }),
+        el("button", {
+          class: "rep-act", type: "button", text: "↓", title: "下移",
+          disabled: index >= total - 1,
+          onclick: () => moveRepeaterItem(name, index, 1),
+        }),
+        collapseBtn,
+        el("button", {
+          class: "rep-del", type: "button", text: "移除",
+          onclick: () => {
+            // 移除前先把所有行的当前 DOM 输入回收到 state，防止其他行的未保存输入丢失
+            const host = document.getElementById(`rep-${name}`);
+            const nodes = host ? Array.from(host.querySelectorAll(".rep-item")) : [];
+            const realIndex = nodes.indexOf(itemNode);
+            const current = collectRepeater(name);
+            const removed = realIndex >= 0 ? current.splice(realIndex, 1)[0] : null;
+            state[name] = current;
+            renderRepeater(name);
+            markProfileDirty();
+            if (removed && itemHasContent(removed)) {
+              toast(`已移除一条${def.title}`, "warn", 5500, {
+                label: "撤销",
+                onClick: () => {
+                  const now = collectRepeater(name);
+                  const insertAt = Math.max(0, Math.min(realIndex, now.length));
+                  now.splice(insertAt, 0, removed);
+                  state[name] = now;
+                  renderRepeater(name);
+                  markProfileDirty();
+                },
+              });
+            }
+          },
+        }),
+      ]),
     ]),
     grid,
   ]);
