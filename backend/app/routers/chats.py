@@ -454,10 +454,13 @@ async def chat_interview(
     """
     from ..interview import generate_questions
     from ..pipeline import (
+        MAX_RAW_TEXT,
         _is_profile_empty,
         _normalize_analysis,
         _profile_from_snapshot,
+        can_reuse_analysis,
         ensure_snapshot_usable,
+        stamp_analysis,
     )
     from .. import mock, prompts
     from ..llm import LLMError
@@ -469,6 +472,9 @@ async def chat_interview(
     raw_text = (chat.raw_text or "").strip()
     if not raw_text:
         raise HTTPException(400, "请先填写「岗位要求」再进行问答")
+    truncated = len(raw_text) > MAX_RAW_TEXT
+    if truncated:
+        raw_text = raw_text[:MAX_RAW_TEXT]
 
     # 未定制的快照始终跟随全局最新（空快照自愈 + 建对话后资料页的新增内容不漏）；
     # 已定制（profile_dirty）的快照绝不自动改写。无差异时不同步、不追加消息。
@@ -480,25 +486,29 @@ async def chat_interview(
     if _is_profile_empty(profile):
         raise HTTPException(400, "尚未填写资料库，请先在「资料」页保存你的资料")
 
+    client = build_client(session)
     analysis = chat.job_analysis or {}
-    if not analysis.get("requirements"):
-        client = build_client(session)
+    if not can_reuse_analysis(analysis, raw_text, client.enabled):
         if client.enabled:
             try:
                 analysis = await client.chat_json(
-                    prompts.SYSTEM_ANALYZE, prompts.build_analyze_user(raw_text)
+                    prompts.SYSTEM_CORE, prompts.build_analyze_user(raw_text)
                 )
             except (LLMError, ValueError) as exc:
                 raise HTTPException(422, f"岗位解析失败：{exc}")
+            source = "llm"
         else:
             analysis = mock.analyze_job(raw_text)
-        analysis = _normalize_analysis(analysis)
+            source = "mock"
+        analysis = stamp_analysis(
+            _normalize_analysis(analysis), raw_text, source=source, truncated=truncated
+        )
         chat.job_analysis = analysis
         chat.updated_at = datetime.now()
         session.add(chat)
         session.commit()
 
-    result = await generate_questions(profile, analysis, build_client(session))
+    result = await generate_questions(profile, analysis, client)
     return InterviewQuestionsOut(**result)
 
 

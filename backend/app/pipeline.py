@@ -142,6 +142,37 @@ def ensure_snapshot_usable(session: Session, chat: Chat) -> bool:
     return True
 
 
+def can_reuse_analysis(
+    existing: dict[str, Any] | None, raw_text: str, llm_enabled: bool
+) -> bool:
+    """判断已落库的 ``chat.job_analysis`` 是否可直接复用（避免问答与生成重复调用 LLM）。
+
+    同时满足：
+    1. 已有非空 ``requirements``；
+    2. ``_raw_hash`` 与当前 ``raw_text`` 指纹一致（未修改过 JD）；
+    3. 若当前已开启 LLM，则缓存结果也必须由 LLM 产出（不把旧 mock 结果当成 LLM 结果复用）。
+    """
+    if not isinstance(existing, dict) or not existing.get("requirements"):
+        return False
+    if existing.get("_raw_hash") != prompts.raw_text_hash(raw_text):
+        return False
+    if llm_enabled and existing.get("_source") != "llm":
+        return False
+    return True
+
+
+def stamp_analysis(
+    analysis: dict[str, Any], raw_text: str, *, source: str, truncated: bool = False
+) -> dict[str, Any]:
+    """给规范化后的 job_analysis 打上指纹与来源标记，供跨步骤复用。"""
+    out = dict(analysis)
+    if truncated:
+        out["truncated"] = True
+    out["_raw_hash"] = prompts.raw_text_hash(raw_text)
+    out["_source"] = source
+    return out
+
+
 def load_profile() -> dict[str, Any]:
     """读取全局资料库（用于新建 chat 时做快照）。"""
     with session_scope() as session:
@@ -174,6 +205,7 @@ async def run_chat(chat_id: int, should_cancel: Callable[[], bool] | None = None
         truncated = len(raw_text) > MAX_RAW_TEXT
         if truncated:
             raw_text = raw_text[:MAX_RAW_TEXT]
+        existing_analysis = dict(chat.job_analysis or {})
         profile = _profile_from_snapshot(chat.profile_snapshot)
         # 未定制的快照始终跟随全局最新（见 ensure_snapshot_usable docstring）；
         # 同步后仍为空（全局也没资料）才报「空资料」。
@@ -184,18 +216,26 @@ async def run_chat(chat_id: int, should_cancel: Callable[[], bool] | None = None
         client = build_client(session)
 
     # 2) 岗位解析（分节 + requirements + employer_questions）
+    #    若生成前问答阶段已对同一份 raw_text 解析过，直接复用，省去一次重复 LLM 调用。
     _check_cancelled()
     await _emit(chat_id, 25, STAGE_ANALYZE)
-    if client.enabled:
-        try:
-            analysis = await client.chat_json(prompts.SYSTEM_ANALYZE, prompts.build_analyze_user(raw_text))
-        except (LLMError, ValueError) as exc:
-            raise RuntimeError(f"岗位解析失败：{exc}") from exc
+    if can_reuse_analysis(existing_analysis, raw_text, client.enabled):
+        analysis = existing_analysis
     else:
-        analysis = mock.analyze_job(raw_text)
-    analysis = _normalize_analysis(analysis)
-    if truncated:
-        analysis["truncated"] = True
+        if client.enabled:
+            try:
+                analysis = await client.chat_json(
+                    prompts.SYSTEM_CORE, prompts.build_analyze_user(raw_text)
+                )
+            except (LLMError, ValueError) as exc:
+                raise RuntimeError(f"岗位解析失败：{exc}") from exc
+            source = "llm"
+        else:
+            analysis = mock.analyze_job(raw_text)
+            source = "mock"
+        analysis = stamp_analysis(
+            _normalize_analysis(analysis), raw_text, source=source, truncated=truncated
+        )
 
     with session_scope() as session:
         chat = session.get(Chat, chat_id)
@@ -211,7 +251,7 @@ async def run_chat(chat_id: int, should_cancel: Callable[[], bool] | None = None
     if client.enabled:
         try:
             spec = await client.chat_json(
-                prompts.SYSTEM_GENERATE, prompts.build_generate_user(profile, analysis)
+                prompts.SYSTEM_CORE, prompts.build_generate_user(profile, analysis)
             )
         except (LLMError, ValueError) as exc:
             raise RuntimeError(f"内容生成失败：{exc}") from exc

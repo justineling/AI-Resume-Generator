@@ -37,13 +37,16 @@ async def ai_edit(resume_id: int, payload: AIEditIn, session: Session = Depends(
 
     try:
         if client.enabled:
+            # 剥离内联 base64 图片再送入 LLM（大幅降低输入/输出 token 且不污染前缀缓存），
+            # 模型返回后再把占位符原样还原。
+            compact_html, data_uri_map = prompts.strip_data_uris(before_html)
             result = await client.chat_json(
-                prompts.SYSTEM_AI_EDIT,
-                prompts.build_ai_edit_user(instruction, before_html, payload.scope, payload.target),
+                prompts.SYSTEM_CORE,
+                prompts.build_ai_edit_user(instruction, compact_html, payload.scope, payload.target),
             )
             if not isinstance(result, dict) or not str(result.get("html", "")).strip():
                 raise LLMError("模型未返回有效 HTML")
-            new_html = str(result["html"])
+            new_html = prompts.restore_data_uris(str(result["html"]), data_uri_map)
             summary = str(result.get("summary") or "已按指令修改")
         else:
             result = mock.edit_html(instruction, before_html, payload.scope, payload.target)

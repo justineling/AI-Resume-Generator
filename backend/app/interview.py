@@ -14,9 +14,9 @@ from typing import Any, Optional
 
 from .llm import LLMClient, LLMError
 from .prompts import (
-    SYSTEM_INTERVIEW_APPLY,
-    SYSTEM_INTERVIEW_APPLY_CHAT,
-    SYSTEM_INTERVIEW_QUESTIONS,
+    SYSTEM_CORE,
+    build_interview_apply_user,
+    build_interview_questions_user,
 )
 
 MAX_QUESTIONS = 6
@@ -157,12 +157,8 @@ async def generate_questions(
     has_analysis = bool(analysis and (analysis.get("requirements") or analysis.get("sections")))
     if client is not None and client.enabled:
         try:
-            user = (
-                "【用户资料】\n" + _json(profile)
-                + ("\n\n【岗位解析与匹配分析】\n" + _json(analysis) if has_analysis else
-                   "\n\n（本次没有岗位信息，请聚焦如何把资料写得更专业、更具体）")
-            )
-            out = await client.chat_json(SYSTEM_INTERVIEW_QUESTIONS, user)
+            user = build_interview_questions_user(profile, analysis if has_analysis else None)
+            out = await client.chat_json(SYSTEM_CORE, user)
             qs = _norm_questions(out)
             if qs:
                 return {"questions": qs, "source": "llm"}
@@ -303,22 +299,11 @@ async def apply_answers(
         return profile
 
     if client is not None and client.enabled:
-        system = SYSTEM_INTERVIEW_APPLY_CHAT if for_chat else SYSTEM_INTERVIEW_APPLY
         try:
-            user = (
-                "【当前资料 JSON】（只读参考，用于判断内容归属，**不要回显**）\n" + _json(profile)
-                + "\n\n【用户的补充回答】\n" + _json(payload, indent=1)
-                + "\n\n请按增量结构输出需要新增的内容。"
-            )
-            delta = await client.chat_json(system, user)
+            user = build_interview_apply_user(profile, payload, for_chat=for_chat)
+            delta = await client.chat_json(SYSTEM_CORE, user)
             return _merge_delta(profile, delta)
         except (LLMError, ValueError):
             pass
 
     return _apply_heuristic(profile, payload)
-
-
-def _json(obj: Any, indent: int = 2) -> str:
-    import json
-
-    return json.dumps(obj, ensure_ascii=False, indent=indent)

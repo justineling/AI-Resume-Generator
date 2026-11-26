@@ -83,7 +83,7 @@ def _profile_dict(p: Profile) -> dict:
     return {k: getattr(p, k) for k in (
         "name", "headline", "email", "phone", "location", "age", "avatar", "summary",
         "links", "education", "experiences", "projects", "skills",
-        "certificates", "languages", "awards",
+        "certificates", "languages", "awards", "extra",
     )}
 
 

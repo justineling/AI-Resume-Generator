@@ -18,7 +18,7 @@ import httpx
 
 from .llm import LLMClient, LLMError
 from .providers import is_local_url
-from .prompts import SYSTEM_EXTRACT_URL
+from .prompts import SYSTEM_CORE, build_extract_url_user
 
 FETCH_TIMEOUT = 20.0
 MAX_HTML_BYTES = 2_000_000      # 响应体上限 2MB
@@ -210,8 +210,8 @@ async def extract_jd_from_text(text: str, client: LLMClient | None) -> dict[str,
     if client is not None and client.enabled:
         try:
             out = await client.chat_json(
-                SYSTEM_EXTRACT_URL,
-                f"以下是招聘网页的正文文本：\n\n<<<PAGE\n{text}\nPAGE>>>",
+                SYSTEM_CORE,
+                build_extract_url_user(text),
             )
             jt = str(out.get("job_title") or "").strip()
             rq = str(out.get("requirements") or "").strip()

@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 from .llm import LLMClient, LLMError
 from .mock import parse_resume_text
-from .prompts import SYSTEM_PARSE_RESUME
+from .prompts import SYSTEM_CORE, build_parse_resume_user
 
 MAX_TEXT_CHARS = 20000
 
@@ -128,8 +128,8 @@ async def parse_profile_text(text: str, client: Optional[LLMClient]) -> dict[str
     if client is not None and client.enabled and text:
         try:
             out = await client.chat_json(
-                SYSTEM_PARSE_RESUME,
-                f"以下是用户的简历原文：\n\n<<<RESUME\n{text[:MAX_TEXT_CHARS]}\nRESUME>>>",
+                SYSTEM_CORE,
+                build_parse_resume_user(text[:MAX_TEXT_CHARS]),
             )
             data = normalize_profile(out)
             if has_content(data):

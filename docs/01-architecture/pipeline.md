@@ -14,8 +14,8 @@
 | 进度 | `stage` 常量 | 文案 | 做了什么 |
 |---|---|---|---|
 | **10%** | `STAGE_LOAD` | 载入资料快照 | 读 `Chat.raw_text`（超 `MAX_RAW_TEXT=20000` 截断）、`_profile_from_snapshot` 归一化、空资料则抛错、`build_client(session)` |
-| **25%** | `STAGE_ANALYZE` | 解析岗位要求 | LLM `chat_json(SYSTEM_ANALYZE, build_analyze_user)` 或 `mock.analyze_job` → `_normalize_analysis`；截断时 `analysis["truncated"]=True`；回填 `chat.job_analysis`，必要时用 `job_title` 更新标题 |
-| **60%** | `STAGE_GENERATE` | 规划版式并生成内容 | LLM `chat_json(SYSTEM_GENERATE, build_generate_user)` 或 `mock.generate_spec` → `_normalize_spec`；pop 出 `coverage` / `coverage_summary` |
+| **25%** | `STAGE_ANALYZE` | 解析岗位要求 | 若 `chat.job_analysis` 已包含同一 `raw_text` 指纹（`_raw_hash`）且来源满足要求（如生成前问答已解析过），**直接复用**省去重复调用；否则走 LLM `chat_json(SYSTEM_CORE, build_analyze_user)` 或 `mock.analyze_job` → `_normalize_analysis` + `stamp_analysis`；回填 `chat.job_analysis`，必要时用 `job_title` 更新标题 |
+| **60%** | `STAGE_GENERATE` | 规划版式并生成内容 | LLM `chat_json(SYSTEM_CORE, build_generate_user)` 或 `mock.generate_spec` → `_normalize_spec`；pop 出 `coverage` / `coverage_summary` |
 | **85%** | `STAGE_RENDER` | 渲染简历版式 | `render_resume_html(normalized)` —— 纯确定性，无 LLM |
 | **100%** | `STAGE_DONE` | 完成 | 落库（覆盖语义）+ 写完成 `ChatMessage(notice)` + 广播 `chat_progress` 与 `chat_updated` |
 
@@ -32,22 +32,21 @@
 
 ---
 
-## 2. 提示词分层（`prompts.py`）
+## 2. 提示词分层与 Prompt Caching 前缀对齐（`prompts.py`）
 
-| 常量 | 用途 | 输出契约 |
+为了最大化 DeepSeek / OpenAI / 通义千问 / Moonshot 等主流供应商的 **Prompt Prefix Cache** 命中率，所有 LLM 调用共享同一份字节级稳定的静态系统前缀 `SYSTEM_CORE`（超过 1024 token 缓存触发阈值），并将各任务的具体指令与易变输入放在 `user` 消息末尾：
+
+| 常量 / 构造器 | 位置 | 用途与前缀复用效果 |
 |---|---|---|
-| `SPEC_CONTRACT` | 拼进 `SYSTEM_GENERATE` 的 spec 结构说明 | theme/layout/header/sections/match_notes/coverage 的字段与各 `type` 的 `content` 结构 |
-| `COVERAGE_CONTRACT` | 拼进 `SYSTEM_GENERATE` 的覆盖清单说明 | `coverage[]` 元素结构 + `summary` |
-| `SYSTEM_ANALYZE` | 岗位解析 | `sections` / `requirements`（带稳定 id）/ `employer_questions` / `tech_stack` / `domain_keywords` / `must_have` … |
-| `SYSTEM_GENERATE` | 版式规划 + 内容生成 + 覆盖清单 | resume spec JSON（含 coverage） |
-| `SYSTEM_AI_EDIT` | AI 二次编辑 | `{"html": 完整片段, "summary": …}` |
-| `SYSTEM_EXTRACT_URL` | 从抓取正文抽取职位名 + 要求原文 | `{"job_title", "requirements"}`（不翻译、不改写） |
-| `SYSTEM_INTERVIEW_QUESTIONS` | 生成 flashcard 问题 | `{"questions":[{topic,question,hint,placeholder}]}` |
-| `SYSTEM_INTERVIEW_APPLY` | 资料页：回答→增量 | `{summary_append, achievements[], skill_notes[], projects_append[]}` |
-| `SYSTEM_INTERVIEW_APPLY_CHAT` | 工作区：回答→增量（贴岗位关键词） | 同上 |
-| `SYSTEM_PARSE_RESUME` | 粘贴简历文本→结构化资料 | 完整 profile JSON（缺字段填空） |
+| `SYSTEM_CORE` | `messages[0]`（system） | 全局铁律 + 写作标准 A–F + 弱→强对照 + `SPEC_CONTRACT` + `COVERAGE_CONTRACT`，所有 7 类 AI 调用 100% 复用 |
+| `profile_context_block(profile)` | `user` 最前（依赖资料的任务） | 经 `canonical_profile_json` 规范化（`sort_keys=True`、紧凑分隔符、剥离 base64 `avatar` 改为 `has_avatar`），跨资料问答 / 岗位问答 / 回答整合 / 跨岗位生成 100% 复用 |
+| `analysis_context_block(analysis)` | `user` 紧随资料块之后 | 经 `canonical_analysis_json` 规范化（剔除 `employer_questions` 与 `_raw_hash`/`_source`），`chat_interview` 与 `pipeline.generate` 字节级一致 |
+| `build_ai_edit_user` + `strip_data_uris` | `user`（HTML 在前、指令在后） | 先剥离 HTML 内联 base64 图片为 `__IMG_DATA_N__`（返回后还原），且将稳定的 `<style>` 与 HTML 放在修改指令之前，避免每次修改破坏缓存 |
+| `TASK_ANALYZE` / `TASK_GENERATE` / `TASK_AI_EDIT` / `TASK_EXTRACT_URL` / `TASK_INTERVIEW_*` / `TASK_PARSE_RESUME` | `user` 末尾 | 精简任务目标与 JSON 输出契约 |
 
-`SYSTEM_GENERATE` 由 `写作标准 A–F` + `硬约束 1–8` + `SPEC_CONTRACT` + `COVERAGE_CONTRACT` 组成。
+同时，`llm.py` 会兼容解析 DeepSeek（`prompt_cache_hit_tokens`）、OpenAI / 通义 / 硅基流动 / 火山（`prompt_tokens_details.cached_tokens`）与 Anthropic 兼容网关（`cache_read_input_tokens`）的缓存命中字段，并以 INFO 级别记录每次请求的缓存命中率（`get_cache_stats()` 可读取进程累计统计）。
+
+`SYSTEM_CORE` 由全局铁律 + `写作标准 A–F` + `SPEC_CONTRACT` + `COVERAGE_CONTRACT` 组成（旧常量名 `SYSTEM_ANALYZE` / `SYSTEM_GENERATE` 等保留为指向 `SYSTEM_CORE` 的兼容别名）。
 
 ### 2.1 `SYSTEM_GENERATE` 的「覆盖 vs 不编造」张力如何化解
 

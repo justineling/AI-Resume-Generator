@@ -26,6 +26,50 @@ from .providers import (
 
 logger = logging.getLogger("app.llm")
 
+#: 进程级 Prompt Cache 统计（用于日志观测与测试校验）
+_CACHE_STATS: dict[str, int] = {
+    "calls": 0,
+    "prompt_tokens": 0,
+    "cached_tokens": 0,
+    "completion_tokens": 0,
+}
+
+
+def extract_cache_usage(usage: dict[str, Any] | None) -> tuple[int, int, int]:
+    """兼容解析各供应商返回的 (prompt_tokens, cached_tokens, completion_tokens)。
+
+    覆盖主流 OpenAI 兼容供应商的字段命名：
+    - DeepSeek：``usage.prompt_cache_hit_tokens``
+    - OpenAI / 通义千问 / 火山 / 硅基流动 / Moonshot：``usage.prompt_tokens_details.cached_tokens``
+    - Anthropic 兼容网关：``usage.cache_read_input_tokens``
+    """
+    u = usage if isinstance(usage, dict) else {}
+    prompt_tokens = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+    completion_tokens = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
+    details = u.get("prompt_tokens_details")
+    cached = u.get("prompt_cache_hit_tokens")
+    if cached is None and isinstance(details, dict):
+        cached = details.get("cached_tokens")
+    if cached is None:
+        cached = u.get("cache_read_input_tokens")
+    cached_tokens = max(0, int(cached or 0))
+    return prompt_tokens, cached_tokens, completion_tokens
+
+
+def get_cache_stats() -> dict[str, Any]:
+    """返回当前进程的 LLM token 与缓存命中率统计。"""
+    pt = _CACHE_STATS["prompt_tokens"]
+    ct = _CACHE_STATS["cached_tokens"]
+    return {
+        **_CACHE_STATS,
+        "cache_hit_rate": round(ct / pt, 4) if pt > 0 else 0.0,
+    }
+
+
+def reset_cache_stats() -> None:
+    for k in _CACHE_STATS:
+        _CACHE_STATS[k] = 0
+
 #: 与供应商强相关的存储键；只要其中任意一个存在，就说明用户保存过配置
 _STORED_KEYS = ("llm_provider_id", "llm_base_url", "llm_model")
 
@@ -200,14 +244,22 @@ class LLMClient:
         except (KeyError, IndexError) as exc:  # pragma: no cover
             raise LLMError(f"LLM 响应格式异常: {data}") from exc
 
-        # 记录 finish_reason 与 completion_tokens，便于排查截断类问题。
+        # 记录 finish_reason、token 与 Prompt Cache 命中率，便于观测缓存效果与排查截断。
         finish_reason = choice.get("finish_reason")
         usage = data.get("usage") or {}
-        completion_tokens = usage.get("completion_tokens")
-        logger.debug(
-            "LLM 响应 model=%s finish_reason=%s completion_tokens=%s",
+        prompt_tokens, cached_tokens, completion_tokens = extract_cache_usage(usage)
+        _CACHE_STATS["calls"] += 1
+        _CACHE_STATS["prompt_tokens"] += prompt_tokens
+        _CACHE_STATS["cached_tokens"] += cached_tokens
+        _CACHE_STATS["completion_tokens"] += completion_tokens
+        hit_pct = (cached_tokens / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
+        logger.info(
+            "LLM 响应 model=%s finish_reason=%s prompt=%d cached=%d (%.1f%%) completion=%d",
             self.model,
             finish_reason,
+            prompt_tokens,
+            cached_tokens,
+            hit_pct,
             completion_tokens,
         )
 
