@@ -1,7 +1,7 @@
 // 应用入口：视图路由、事件流、设置弹窗
 import { api, connectEvents } from "./api.js";
 import { $, $$, el, toast } from "./ui.js";
-import { initProfile, isProfileEmpty, currentProfile } from "./profile.js";
+import { initProfile, isProfileEmpty, currentProfile, isProfileDirty } from "./profile.js";
 import { initChat, refreshChats, applyChatEvent } from "./chat.js";
 import { initResume, refreshResumes, openResume } from "./resume.js";
 
@@ -31,6 +31,11 @@ async function ensureProviders() {
 }
 
 function switchView(name) {
+  const prev = activeView;
+  // 从 01 资料切去 02 工作区且有未保存改动时温和提醒（不打断切换）
+  if (prev === "profile" && name === "workspace" && isProfileDirty()) {
+    toast("「01 资料」有未保存修改（已暂存本地草稿），生成前请记得点保存", "warn", 4500);
+  }
   activeView = name;
   $$(".rail-item").forEach((btn) => {
     const on = btn.dataset.view === name;
@@ -631,9 +636,9 @@ async function boot() {
 
   // 模块初始化
   await initProfile();
-  // 新用户资料为空 -> 默认进入 01 资料页（判定与后端 _is_profile_empty 一致），
-  // 引导先填资料；非空则维持 index.html 默认的工作区视图（02）
-  if (isProfileEmpty(currentProfile())) switchView("profile");
+  // 新用户资料为空，或刚从本地恢复了未保存资料草稿 -> 默认进入 01 资料页，
+  // 引导先填资料或确认保存草稿；否则维持 index.html 默认的工作区视图（02）
+  if (isProfileEmpty(currentProfile()) || isProfileDirty()) switchView("profile");
   initChat({ openResume: (rid) => openResume(rid), switchView });
   initResume(switchView);
 

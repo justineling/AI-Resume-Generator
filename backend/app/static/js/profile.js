@@ -78,7 +78,12 @@ const SCALARS = {
   location: "pf-location", age: "pf-age", summary: "pf-summary",
 };
 
+const PROFILE_DRAFT_KEY = "arg.profile.draft";
+
 let state = { avatar: "" };
+let profileDirty = false;
+let serverUpdatedAt = "";
+let draftTimer = null;
 
 // 与后端 pipeline._is_profile_empty 同款判定：无姓名且经历/技能/教育全空。
 // 字段清单统一在这里维护，调用方（如 app.js 的启动视图选择）不要自行复制。
@@ -96,20 +101,84 @@ export function currentProfile() {
   return state;
 }
 
+export function isProfileDirty() {
+  return profileDirty;
+}
+
+function clearProfileDraft() {
+  if (draftTimer) {
+    clearTimeout(draftTimer);
+    draftTimer = null;
+  }
+  try {
+    localStorage.removeItem(PROFILE_DRAFT_KEY);
+  } catch { /* 隐私模式忽略 */ }
+}
+
+function writeProfileDraftNow() {
+  if (!profileDirty) return;
+  const data = collectProfile();
+  const payload = { base_updated_at: serverUpdatedAt, data };
+  try {
+    localStorage.setItem(PROFILE_DRAFT_KEY, JSON.stringify(payload));
+  } catch {
+    // 头像 data-url 可能超出 localStorage 配额：去掉头像保住全部文本输入
+    try {
+      localStorage.setItem(PROFILE_DRAFT_KEY, JSON.stringify({
+        base_updated_at: serverUpdatedAt,
+        data: { ...data, avatar: "" },
+      }));
+    } catch { /* 忽略 */ }
+  }
+}
+
+function scheduleProfileDraft() {
+  if (draftTimer) clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    draftTimer = null;
+    writeProfileDraftNow();
+  }, 250);
+}
+
+function readProfileDraft() {
+  try {
+    const raw = localStorage.getItem(PROFILE_DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && parsed.data ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function markProfileDirty(msg = "有未保存修改（已暂存本地草稿）") {
+  profileDirty = true;
+  setState(msg, true);
+  scheduleProfileDraft();
+}
+
 export async function initProfile() {
-  // 绑定添加按钮
+  // 绑定添加按钮：保留已有行的未保存输入，只追加新行并聚焦首个输入框
   document.querySelectorAll("[data-add]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const name = btn.dataset.add;
-      state[name] = state[name] || [];
-      state[name].push(emptyItem(name));
-      renderRepeater(name);
+      appendRepeaterItem(name);
     });
   });
 
+  // 标量字段输入监听：实时标记未保存并写入本地草稿
+  for (const id of Object.values(SCALARS)) {
+    const node = document.getElementById(id);
+    if (node) node.addEventListener("input", () => markProfileDirty());
+  }
+
   // 头像
   $("#pf-avatar-file").addEventListener("change", onAvatarPick);
-  $("#btn-avatar-clear").addEventListener("click", () => { state.avatar = ""; paintAvatar(); });
+  $("#btn-avatar-clear").addEventListener("click", () => {
+    state.avatar = "";
+    paintAvatar();
+    markProfileDirty();
+  });
 
   // 保存
   $("#btn-save-profile").addEventListener("click", saveProfile);
@@ -126,14 +195,31 @@ export async function initProfile() {
   $("#btn-export-profile").addEventListener("click", exportProfile);
   $("#pf-import-file").addEventListener("change", importProfile);
 
+  // 页面隐藏/关闭前立即落盘本地草稿，防止误刷新丢失
+  window.addEventListener("pagehide", writeProfileDraftNow);
+
   await loadProfile();
 }
 
 async function loadProfile() {
   try {
     const p = await api.getProfile();
+    serverUpdatedAt = p.updated_at || "";
     applyProfileData(p);
-    setState(`已载入 · ${fmtTime(p.updated_at)}`);
+    profileDirty = false;
+    setState(`已载入 · ${fmtTime(p.updated_at)}`, false);
+
+    // 若存在基于同一服务端版本的未保存本地草稿，自动恢复避免丢输入
+    const draft = readProfileDraft();
+    if (draft && draft.base_updated_at === serverUpdatedAt) {
+      const restored = { ...p, ...draft.data, avatar: draft.data.avatar || p.avatar || "" };
+      applyProfileData(restored);
+      profileDirty = true;
+      setState("已恢复上次未保存草稿（记得点保存）", true);
+      toast("已恢复上次未保存的资料草稿，确认后请点「保存资料」", "warn", 5000);
+    } else if (draft) {
+      clearProfileDraft();
+    }
   } catch (err) {
     toast(`载入资料失败：${err.message}`, "err");
   }
@@ -171,8 +257,11 @@ async function runInterview() {
       skipLabel: "暂不需要",
       onSubmit: async (answers) => {
         const saved = await api.profileInterviewApply(answers);
+        serverUpdatedAt = saved.updated_at || "";
+        profileDirty = false;
+        clearProfileDraft();
         applyProfileData(saved);
-        setState(`已更新 · ${fmtTime(saved.updated_at)}`);
+        setState(`已更新 · ${fmtTime(saved.updated_at)}`, false);
         toast("已根据你的补充更新资料", "ok");
       },
       onSkip: () => {},   // 「暂不需要」= 直接关闭，不发请求
@@ -211,8 +300,11 @@ async function runResumeImport() {
   setImportStatus("pending", "正在解析简历文本…");
   try {
     const saved = await api.importProfileText(text);
+    serverUpdatedAt = saved.updated_at || "";
+    profileDirty = false;
+    clearProfileDraft();
     applyProfileData(saved);
-    setState(`已更新 · ${fmtTime(saved.updated_at)}`);
+    setState(`已更新 · ${fmtTime(saved.updated_at)}`, false);
     $("#resume-import-dialog").close();
     const nExp = (saved.experiences || []).length;
     const nSkill = (saved.skills || []).length;
@@ -246,6 +338,27 @@ function renderRepeater(name) {
   items.forEach((item, index) => host.appendChild(repItem(name, item, index)));
 }
 
+// 追加一行：先同步当前 DOM 里的未保存输入到 state，再仅插入新行 DOM，
+// 绝不销毁或重置用户已在其他行输入的未保存内容。
+function appendRepeaterItem(name) {
+  const host = document.getElementById(`rep-${name}`);
+  if (!host) return;
+  const current = collectRepeater(name);
+  const fresh = emptyItem(name);
+  current.push(fresh);
+  state[name] = current;
+
+  const emptyHint = host.querySelector(".empty");
+  if (emptyHint) emptyHint.remove();
+
+  const node = repItem(name, fresh, current.length - 1);
+  host.appendChild(node);
+  markProfileDirty();
+
+  const firstInput = node.querySelector("input, textarea");
+  if (firstInput) firstInput.focus();
+}
+
 function repItem(name, item, index) {
   const def = REPEATERS[name];
   const grid = el("div", { class: "rep-grid" });
@@ -257,21 +370,32 @@ function repItem(name, item, index) {
     control.value = value;
     control.dataset.field = f.key;
     control.dataset.type = f.type || "text";
+    control.addEventListener("input", () => markProfileDirty());
     const wrap = el("label", { class: `field${f.block ? " field-block" : ""}` }, [
       el("span", { text: f.label }), control,
     ]);
     grid.appendChild(wrap);
   }
-  return el("div", { class: "rep-item", dataset: { name, index } }, [
+  const itemNode = el("div", { class: "rep-item", dataset: { name, index } }, [
     el("div", { class: "rep-head" }, [
       el("span", { class: "rep-index", text: `${String(index + 1).padStart(2, "0")} / ${def.title}` }),
       el("button", {
         class: "rep-del", type: "button", text: "移除",
-        onclick: () => { state[name].splice(index, 1); renderRepeater(name); },
+        onclick: () => {
+          // 移除前先把所有行的当前 DOM 输入回收到 state，防止其他行的未保存输入丢失
+          const host = document.getElementById(`rep-${name}`);
+          const nodes = host ? Array.from(host.querySelectorAll(".rep-item")) : [];
+          const realIndex = nodes.indexOf(itemNode);
+          state[name] = collectRepeater(name);
+          if (realIndex >= 0) state[name].splice(realIndex, 1);
+          renderRepeater(name);
+          markProfileDirty();
+        },
       }),
     ]),
     grid,
   ]);
+  return itemNode;
 }
 
 function toInputValue(v, type) {
@@ -306,7 +430,11 @@ function onAvatarPick(ev) {
   if (!file) return;
   if (file.size > 2 * 1024 * 1024) { toast("头像请小于 2MB", "warn"); return; }
   const reader = new FileReader();
-  reader.onload = () => { state.avatar = String(reader.result); paintAvatar(); };
+  reader.onload = () => {
+    state.avatar = String(reader.result);
+    paintAvatar();
+    markProfileDirty();
+  };
   reader.readAsDataURL(file);
 }
 
@@ -344,7 +472,10 @@ async function saveProfile() {
     const payload = collectProfile();
     const saved = await api.saveProfile(payload);
     state = { ...state, ...saved };
-    setState(`已保存 · ${fmtTime(saved.updated_at)}`);
+    serverUpdatedAt = saved.updated_at || "";
+    profileDirty = false;
+    clearProfileDraft();
+    setState(`已保存 · ${fmtTime(saved.updated_at)}`, false);
     toast("资料已保存，可去 02 生成简历", "ok");
   } catch (err) {
     toast(`保存失败：${err.message}`, "err");
@@ -353,9 +484,11 @@ async function saveProfile() {
   }
 }
 
-function setState(text) {
+function setState(text, isDirty = false) {
   const node = $("#profile-state");
-  if (node) node.textContent = text;
+  if (!node) return;
+  node.textContent = text;
+  node.classList.toggle("is-dirty", !!isDirty);
 }
 
 function exportProfile() {
@@ -385,6 +518,7 @@ function importProfile(ev) {
         renderRepeater(name);
       }
       paintAvatar();
+      markProfileDirty("已导入 JSON，记得点保存");
       toast("已导入，记得点保存", "ok");
     } catch (err) {
       toast(`导入失败：${err.message}`, "err");

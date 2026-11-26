@@ -568,6 +568,7 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 .spacer { flex: 1 1 auto; }
 .hint { color: var(--muted); font-size: 11.5px; margin: 6px 0 0; }
 .save-state { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.1em; color: var(--state); }
+.save-state.is-dirty { color: var(--warn); }
 .count-chip {
   font-family: var(--font-mono); font-size: 11px; color: var(--signal);
   border: 1px solid var(--signal-dim); padding: 1px 9px;
