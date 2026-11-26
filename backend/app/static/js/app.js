@@ -224,6 +224,21 @@ function applyProvider(providerId, opts = {}) {
   setTestResult("", "");
 }
 
+async function paintCacheStats() {
+  const node = $("#cfg-cache-stats");
+  if (!node) return;
+  try {
+    const c = await api.getCacheStats();
+    const hitPct = ((c.cache_hit_rate || 0) * 100).toFixed(1);
+    const savePct = ((c.estimated_input_savings_rate || 0) * 100).toFixed(1);
+    node.textContent =
+      `DeepSeek 前缀缓存命中率：${hitPct}%（命中 ${c.cached_tokens || 0} / 总输入 ${c.prompt_tokens || 0} tokens，` +
+      `估算节省输入费用 ${savePct}%） · L1 本地 0-token 命中 ${c.local_hits || 0} 次 · 调用 ${c.calls || 0} 次`;
+  } catch {
+    node.textContent = "";
+  }
+}
+
 async function openSettings() {
   try {
     const [s] = await Promise.all([api.getLLMSettings(), ensureProviders()]);
@@ -240,6 +255,7 @@ async function openSettings() {
     $("#cfg-key").placeholder = s.has_key ? "已配置，留空保持不变" : "留空则使用降级模式";
     paintKeyStatus(s);
     setTestResult("", "");
+    await paintCacheStats();
   } catch (err) {
     toast(`读取设置失败：${err.message}`, "err");
   }
@@ -617,6 +633,14 @@ async function boot() {
   // 设置
   $("#btn-settings").addEventListener("click", openSettings);
   $("#btn-close-settings").addEventListener("click", () => $("#settings-dialog").close());
+  const resetCacheBtn = $("#btn-reset-cache-stats");
+  if (resetCacheBtn) {
+    resetCacheBtn.addEventListener("click", async () => {
+      await api.resetCacheStats();
+      await paintCacheStats();
+      toast("已清零缓存统计", "ok");
+    });
+  }
   $("#btn-save-settings").addEventListener("click", saveSettings);
   $("#btn-test").addEventListener("click", testConnection);
   $("#cfg-provider").addEventListener("change", () => applyProvider($("#cfg-provider").value, {}));

@@ -32,21 +32,19 @@
 
 ---
 
-## 2. 提示词分层与 Prompt Caching 前缀对齐（`prompts.py`）
+## 2. DeepSeek 提示词分层与缓存优化（`prompts.py` + `llm.py`）
 
-为了最大化 DeepSeek / OpenAI / 通义千问 / Moonshot 等主流供应商的 **Prompt Prefix Cache** 命中率，所有 LLM 调用共享同一份字节级稳定的静态系统前缀 `SYSTEM_CORE`（超过 1024 token 缓存触发阈值），并将各任务的具体指令与易变输入放在 `user` 消息末尾：
+项目以 **DeepSeek Context Caching（自动 64-token 块磁盘前缀缓存，命中输入按 0.1x 计费）** 为核心方针，通过五层机制把缓存命中率与节省率最大化：
 
-| 常量 / 构造器 | 位置 | 用途与前缀复用效果 |
+| 机制 | 实现位置 | 效果 |
 |---|---|---|
-| `SYSTEM_CORE` | `messages[0]`（system） | 全局铁律 + 写作标准 A–F + 弱→强对照 + `SPEC_CONTRACT` + `COVERAGE_CONTRACT`，所有 7 类 AI 调用 100% 复用 |
-| `profile_context_block(profile)` | `user` 最前（依赖资料的任务） | 经 `canonical_profile_json` 规范化（`sort_keys=True`、紧凑分隔符、剥离 base64 `avatar` 改为 `has_avatar`），跨资料问答 / 岗位问答 / 回答整合 / 跨岗位生成 100% 复用 |
-| `analysis_context_block(analysis)` | `user` 紧随资料块之后 | 经 `canonical_analysis_json` 规范化（剔除 `employer_questions` 与 `_raw_hash`/`_source`），`chat_interview` 与 `pipeline.generate` 字节级一致 |
-| `build_ai_edit_user` + `strip_data_uris` | `user`（HTML 在前、指令在后） | 先剥离 HTML 内联 base64 图片为 `__IMG_DATA_N__`（返回后还原），且将稳定的 `<style>` 与 HTML 放在修改指令之前，避免每次修改破坏缓存 |
-| `TASK_ANALYZE` / `TASK_GENERATE` / `TASK_AI_EDIT` / `TASK_EXTRACT_URL` / `TASK_INTERVIEW_*` / `TASK_PARSE_RESUME` | `user` 末尾 | 精简任务目标与 JSON 输出契约 |
+| **共享静态系统前缀** | `prompts.SYSTEM_CORE` | 所有 7 类 AI 调用共用同一份静态 `messages[0]`，跨任务、跨岗位 100% 复用前缀 |
+| **Append-Only 资料分层** | `extra._cache_layers` + `canonical_profile_json` + `supplement_context_block` | 问答补充 / 本岗位微调不改写底层 `BASE_PROFILE_BLOCK`，按 `SYSTEM_CORE → BASE_PROFILE → ANALYSIS → SUPPLEMENT → TASK` 顺序追加；答完问题进生成时 `BASE_PROFILE + ANALYSIS` 100% 命中缓存 |
+| **真局部编辑 + 多轮复用 + 剥离** | `ai_edit.py` + `strip_style_blocks` + `extract_section_html` | 内容类修改自动剥离 `<style>` 与 base64 图片；指定章节只送出该 `<section>`；连续整份微调自动走多轮 `messages` 复用前置 HTML 与回复缓存 |
+| **L1 本地内容寻址缓存** | `models.LLMCache` + `l1_cache_get/set` | `analyze_job` / `chat_interview` / `extract_jd_from_text` / `parse_profile_text` 跨对话与重试 **0 token** 命中 |
+| **长连接池 + 冷启动防穿透** | `llm._get_http_client` + `_prefix_lock` | 全局复用 `httpx.AsyncClient`（提升 DeepSeek 路由亲和性）；同基础前缀首请求先行预热后再并发放行，避免多 worker 冷启动穿透 |
 
-同时，`llm.py` 会兼容解析 DeepSeek（`prompt_cache_hit_tokens`）、OpenAI / 通义 / 硅基流动 / 火山（`prompt_tokens_details.cached_tokens`）与 Anthropic 兼容网关（`cache_read_input_tokens`）的缓存命中字段，并以 INFO 级别记录每次请求的缓存命中率（`get_cache_stats()` 可读取进程累计统计）。
-
-`SYSTEM_CORE` 由全局铁律 + `写作标准 A–F` + `SPEC_CONTRACT` + `COVERAGE_CONTRACT` 组成（旧常量名 `SYSTEM_ANALYZE` / `SYSTEM_GENERATE` 等保留为指向 `SYSTEM_CORE` 的兼容别名）。
+`llm.py` 解析 DeepSeek 返回的 `usage.prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`（同时兼容 OpenAI / Anthropic 字段），并通过 `GET /api/settings/cache-stats` 在设置弹窗实时展示缓存命中率、估算节省输入费用比例与 L1 0-token 命中次数。
 
 ### 2.1 `SYSTEM_GENERATE` 的「覆盖 vs 不编造」张力如何化解
 

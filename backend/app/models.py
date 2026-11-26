@@ -155,6 +155,19 @@ class EditLog(SQLModel, table=True):
 
 
 # --------------------------------------------------------------------------- #
+# L1 本地内容寻址缓存（0 token 命中）
+# --------------------------------------------------------------------------- #
+class LLMCache(SQLModel, table=True):
+    """确定性 LLM 解析/提问结果本地缓存（跨对话复用，0 token 消耗）。"""
+
+    cache_key: str = Field(primary_key=True)
+    kind: str = Field(default="", index=True)   # analyze / interview / extract_url / parse_resume
+    model: str = Field(default="")
+    value: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
+    created_at: datetime = Field(default_factory=_now)
+
+
+# --------------------------------------------------------------------------- #
 # 应用设置（可运行时修改，覆盖 .env）
 # --------------------------------------------------------------------------- #
 class AppSetting(SQLModel, table=True):

@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session
 
 from ..db import get_session
-from ..llm import get_runtime_config, set_runtime_config
+from ..llm import get_cache_stats, get_runtime_config, reset_cache_stats, set_runtime_config
 from ..providers import (
     CUSTOM_PROVIDER_ID,
     get_provider,
@@ -122,6 +122,22 @@ def update_llm_settings(
         llm_max_tokens=max_tokens,
     )
     return get_llm_settings(session)
+
+
+# --------------------------------------------------------------------------- #
+# DeepSeek / LLM 缓存命中统计
+# --------------------------------------------------------------------------- #
+@router.get("/cache-stats")
+def read_cache_stats() -> dict[str, Any]:
+    """返回当前进程的 DeepSeek Prefix Cache 与 L1 本地缓存命中统计。"""
+    return get_cache_stats()
+
+
+@router.post("/cache-stats/reset")
+def clear_cache_stats() -> dict[str, Any]:
+    """清零当前进程的缓存命中计数器。"""
+    reset_cache_stats()
+    return get_cache_stats()
 
 
 # --------------------------------------------------------------------------- #

@@ -18,7 +18,7 @@ from sqlmodel import Session, select
 
 from ..db import get_session
 from ..events import EVENT_CHAT_MESSAGE, hub
-from ..llm import build_client, get_runtime_config
+from ..llm import build_client, get_runtime_config, l1_cache_get, l1_cache_set, make_cache_key
 from ..models import Chat, ChatMessage, EditLog, Profile, Resume
 from ..pipeline import _profile_to_dict
 from ..scheduler import scheduler
@@ -277,8 +277,34 @@ def get_chat_profile(chat_id: int, session: Session = Depends(get_session)) -> P
 @router.put("/{chat_id}/profile", response_model=ChatOut)
 def put_chat_profile(chat_id: int, payload: ProfileIn, session: Session = Depends(get_session)) -> ChatOut:
     """修改 chat 内的资料快照——只影响本 chat，不影响全局，也不影响其它 chat。"""
+    from ..prompts import strip_cache_layers
+
     chat = _get_chat_or_404(session, chat_id)
-    chat.profile_snapshot = payload.model_dump()
+    prev = chat.profile_snapshot or {}
+    prev_extra = dict(prev.get("extra") or {})
+    prev_layers = prev_extra.get("_cache_layers")
+
+    data = payload.model_dump()
+    out_extra = dict(data.get("extra") or {})
+    if isinstance(prev_layers, dict) and isinstance(prev_layers.get("base"), dict):
+        layers = {
+            "base": prev_layers["base"],
+            "supplements": list(prev_layers.get("supplements") or []),
+        }
+    else:
+        layers = {
+            "base": strip_cache_layers(prev) if prev else strip_cache_layers(data),
+            "supplements": [],
+        }
+    layers["identity_override"] = {
+        "name": data.get("name", ""),
+        "headline": data.get("headline", ""),
+        "summary": data.get("summary", ""),
+    }
+    out_extra["_cache_layers"] = layers
+    data["extra"] = out_extra
+
+    chat.profile_snapshot = data
     chat.profile_dirty = True
     chat.updated_at = datetime.now()
     session.add(chat)
@@ -347,14 +373,17 @@ async def import_chat_profile_text(
 
     parsed = await parse_profile_text(text, build_client(session))
 
+    from ..interview import append_cache_supplement
+
     base = chat.profile_snapshot or {}
     base_norm = normalize_profile(base)
     if not has_content(base_norm):
         # 快照为空（尚无任何资料）-> 直接采用解析结果
         merged = normalize_profile(parsed)
     else:
-        # 非空 -> 按字段合并（只增补，不覆盖）
+        # 非空 -> 按字段合并（只增补，不覆盖），并记录进 Append-Only 缓存层
         merged = merge_profiles(base, parsed)
+        merged = append_cache_supplement(base, merged, {"kind": "workspace_import", "parsed": parsed})
 
     chat.profile_snapshot = merged
     chat.profile_dirty = True            # 快照已被本对话定制
@@ -489,20 +518,29 @@ async def chat_interview(
     client = build_client(session)
     analysis = chat.job_analysis or {}
     if not can_reuse_analysis(analysis, raw_text, client.enabled):
-        if client.enabled:
-            try:
-                analysis = await client.chat_json(
-                    prompts.SYSTEM_CORE, prompts.build_analyze_user(raw_text)
-                )
-            except (LLMError, ValueError) as exc:
-                raise HTTPException(422, f"岗位解析失败：{exc}")
-            source = "llm"
+        cache_key = make_cache_key("analyze", client, prompts.raw_text_hash(raw_text)) if client.enabled else ""
+        cached_analysis = l1_cache_get("analyze", cache_key) if cache_key else None
+        if cached_analysis and cached_analysis.get("requirements"):
+            analysis = stamp_analysis(
+                _normalize_analysis(cached_analysis), raw_text, source="llm", truncated=truncated
+            )
         else:
-            analysis = mock.analyze_job(raw_text)
-            source = "mock"
-        analysis = stamp_analysis(
-            _normalize_analysis(analysis), raw_text, source=source, truncated=truncated
-        )
+            if client.enabled:
+                try:
+                    analysis = await client.chat_json(
+                        prompts.SYSTEM_CORE, prompts.build_analyze_user(raw_text)
+                    )
+                except (LLMError, ValueError) as exc:
+                    raise HTTPException(422, f"岗位解析失败：{exc}")
+                source = "llm"
+            else:
+                analysis = mock.analyze_job(raw_text)
+                source = "mock"
+            analysis = stamp_analysis(
+                _normalize_analysis(analysis), raw_text, source=source, truncated=truncated
+            )
+            if client.enabled and cache_key and analysis.get("requirements"):
+                l1_cache_set("analyze", cache_key, client.model, analysis)
         chat.job_analysis = analysis
         chat.updated_at = datetime.now()
         session.add(chat)

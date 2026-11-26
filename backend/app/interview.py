@@ -12,11 +12,15 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from .llm import LLMClient, LLMError
+from .llm import LLMClient, LLMError, l1_cache_get, l1_cache_set, make_cache_key
 from .prompts import (
     SYSTEM_CORE,
     build_interview_apply_user,
     build_interview_questions_user,
+    canonical_analysis_json,
+    canonical_profile_json,
+    profile_prefix_hash,
+    strip_cache_layers,
 )
 
 MAX_QUESTIONS = 6
@@ -156,11 +160,25 @@ async def generate_questions(
     """生成 flashcard 问题。有 analysis 时聚焦「岗位缺口」，否则聚焦「资料完善」。"""
     has_analysis = bool(analysis and (analysis.get("requirements") or analysis.get("sections")))
     if client is not None and client.enabled:
+        cache_key = make_cache_key(
+            "interview",
+            client,
+            canonical_profile_json(profile),
+            canonical_analysis_json(analysis) if has_analysis else "",
+        )
+        cached = l1_cache_get("interview", cache_key)
+        if cached and isinstance(cached.get("questions"), list):
+            return {"questions": cached["questions"], "source": "llm"}
         try:
             user = build_interview_questions_user(profile, analysis if has_analysis else None)
-            out = await client.chat_json(SYSTEM_CORE, user)
+            out = await client.chat_json(
+                SYSTEM_CORE,
+                user,
+                warm_prefix_key=f"{client.base_url}|{client.model}|{profile_prefix_hash(profile)}",
+            )
             qs = _norm_questions(out)
             if qs:
+                l1_cache_set("interview", cache_key, client.model, {"questions": qs})
                 return {"questions": qs, "source": "llm"}
         except (LLMError, ValueError):
             pass  # 回落启发式
@@ -291,19 +309,64 @@ async def apply_answers(
     *,
     for_chat: bool = False,
 ) -> dict[str, Any]:
-    """把用户回答整合进资料（只增补）。返回新的资料 dict。"""
+    """把用户回答整合进资料（只增补）。返回新的资料 dict。
+
+    当 ``for_chat=True`` 时，同时把基础快照与本次增量记录进 ``extra._cache_layers``
+    （Append-Only 层），让后续简历生成继续命中 DeepSeek ``BASE_PROFILE + ANALYSIS`` 前缀缓存。
+    """
     payload = [{"topic": a.get("topic", ""), "question": a.get("question", ""),
                 "answer": a.get("answer", "")} for a in answers
                if str(a.get("answer") or "").strip()]
     if not payload:
         return profile
 
+    delta_record: dict[str, Any] | None = None
+    merged: dict[str, Any] | None = None
     if client is not None and client.enabled:
         try:
             user = build_interview_apply_user(profile, payload, for_chat=for_chat)
-            delta = await client.chat_json(SYSTEM_CORE, user)
-            return _merge_delta(profile, delta)
+            delta = await client.chat_json(
+                SYSTEM_CORE,
+                user,
+                warm_prefix_key=f"{client.base_url}|{client.model}|{profile_prefix_hash(profile)}",
+            )
+            merged = _merge_delta(profile, delta)
+            delta_record = {"kind": "interview_llm", "delta": delta}
         except (LLMError, ValueError):
-            pass
+            merged = None
 
-    return _apply_heuristic(profile, payload)
+    if merged is None:
+        merged = _apply_heuristic(profile, payload)
+        delta_record = {"kind": "interview_answers", "answers": payload}
+
+    if for_chat and delta_record is not None:
+        merged = append_cache_supplement(profile, merged, delta_record)
+    return merged
+
+
+def append_cache_supplement(
+    before_profile: dict[str, Any],
+    after_profile: dict[str, Any],
+    record: dict[str, Any],
+) -> dict[str, Any]:
+    """维护 ``extra._cache_layers``：首次定制时冻结 base，后续仅追加 supplements。"""
+    out = dict(after_profile)
+    before_extra = dict(before_profile.get("extra") or {})
+    prev_layers = before_extra.get("_cache_layers")
+    if isinstance(prev_layers, dict) and isinstance(prev_layers.get("base"), dict):
+        layers = {
+            "base": prev_layers["base"],
+            "supplements": list(prev_layers.get("supplements") or []),
+            **({"identity_override": prev_layers["identity_override"]}
+               if isinstance(prev_layers.get("identity_override"), dict) else {}),
+        }
+    else:
+        layers = {
+            "base": strip_cache_layers(before_profile),
+            "supplements": [],
+        }
+    layers["supplements"].append(record)
+    out_extra = dict(out.get("extra") or {})
+    out_extra["_cache_layers"] = layers
+    out["extra"] = out_extra
+    return out

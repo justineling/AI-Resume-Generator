@@ -99,8 +99,9 @@ SYSTEM_CORE = (
    - 解析简历/网页原文时，只抽取原文真实存在的信息；原文未写的一律留空，不得按常识补全。
 2. 【只输出合法 JSON】
    - 严格按【当前任务】给出的 JSON 键名与类型输出，不遗漏必填字段，不输出多余说明文字。
-3. 【隐私与安全】
-   - 简历 HTML 编辑时，保留图片占位符（如 __IMG_DATA_0__）原样不动，不要删改或尝试还原 base64。
+3. 【隐私与占位符保护】
+   - 简历 HTML 编辑时，若输入中含有图片占位符（如 __IMG_DATA_0__）或样式占位符（如 __STYLE_BLOCK_0__），
+     必须原样保留占位符，不要删改或尝试还原。
 
 ======================== 专业简历写作标准（A–F） ========================
 A. 丰富度靠「技术深度」换，绝不靠「编造」换。
@@ -341,6 +342,11 @@ _PROFILE_CANONICAL_LISTS = (
 )
 _ANALYSIS_INTERNAL_KEYS = frozenset({"employer_questions", "_raw_hash", "_source"})
 _DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+")
+_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.S | re.I)
+_STYLE_INTENT_RE = re.compile(
+    r"(样式|配色|颜色|深色|浅色|主题|字体|字号|间距|边距|排版|版式|css|style|color|theme|dark|light|font|layout|margin|padding)",
+    re.I,
+)
 
 
 def raw_text_hash(text: str) -> str:
@@ -348,16 +354,33 @@ def raw_text_hash(text: str) -> str:
     return hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()[:16]
 
 
+def _clean_extra(extra: Any) -> dict[str, Any]:
+    if not isinstance(extra, dict):
+        return {}
+    return {k: v for k, v in extra.items() if k != "_cache_layers"}
+
+
+def strip_cache_layers(profile: dict[str, Any] | None) -> dict[str, Any]:
+    """返回不含内部 ``_cache_layers`` 元数据的干净 profile 副本。"""
+    src = dict(profile or {})
+    src["extra"] = _clean_extra(src.get("extra"))
+    return src
+
+
 def canonical_profile_json(profile: dict[str, Any] | None) -> str:
-    """把用户资料序列化为确定性紧凑 JSON，用于跨调用前缀缓存命中。
+    """把基础用户资料序列化为确定性紧凑 JSON，用于 DeepSeek 前缀缓存命中。
 
     关键处理：
-    1. 固定字段集 + ``sort_keys=True`` + 紧凑分隔符，避免不同入口字段顺序不一致导致缓存失效，
-       同时省去 ``indent=2`` 带来的约 25% 空白 token。
-    2. 剥离原始 base64 ``avatar``，改为布尔字段 ``has_avatar``（头像由 renderer 在 Python 侧
-       原样回注，LLM 从不需要阅读数万 token 的 base64 字符）。
+    1. 若存在 ``extra._cache_layers.base``（说明本对话做过问答补充/微调），序列化
+       不可变 ``base``，确保后续追加的增量绝不破坏前面整块资料 + 岗位分析的前缀缓存。
+    2. 固定字段集 + ``sort_keys=True`` + 紧凑分隔符（省去 ~25% 空白 token）。
+    3. 剥离原始 base64 ``avatar``，改为 ``has_avatar`` 布尔字段。
     """
-    src = profile or {}
+    raw = profile or {}
+    extra = raw.get("extra") if isinstance(raw.get("extra"), dict) else {}
+    layers = extra.get("_cache_layers") if isinstance(extra.get("_cache_layers"), dict) else {}
+    src = layers.get("base") if isinstance(layers.get("base"), dict) else raw
+
     clean: dict[str, Any] = {}
     for key in _PROFILE_CANONICAL_SCALARS:
         val = src.get(key)
@@ -365,9 +388,33 @@ def canonical_profile_json(profile: dict[str, Any] | None) -> str:
     for key in _PROFILE_CANONICAL_LISTS:
         val = src.get(key)
         clean[key] = list(val) if isinstance(val, list) else []
-    clean["extra"] = dict(src.get("extra") or {})
-    clean["has_avatar"] = bool(str(src.get("avatar") or "").strip())
+    clean["extra"] = _clean_extra(src.get("extra"))
+    clean["has_avatar"] = bool(str(src.get("avatar") or raw.get("avatar") or "").strip())
     return json.dumps(clean, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def supplement_context_block(profile: dict[str, Any] | None) -> str:
+    """把本岗位追加微调与问答增量序列化到前缀缓存末尾（Append-Only 层）。"""
+    raw = profile or {}
+    extra = raw.get("extra") if isinstance(raw.get("extra"), dict) else {}
+    layers = extra.get("_cache_layers") if isinstance(extra.get("_cache_layers"), dict) else {}
+    supp = layers.get("supplements") if isinstance(layers.get("supplements"), list) else []
+    ident = layers.get("identity_override") if isinstance(layers.get("identity_override"), dict) else None
+    if not supp and not ident:
+        return ""
+    payload: dict[str, Any] = {}
+    if ident:
+        payload["identity_override"] = ident
+    if supp:
+        payload["supplements"] = supp
+    return (
+        "【本岗位追加补充与微调（生成简历时须一并纳入；若含 identity_override 则优先采用其中的姓名/定位/简介）】\n"
+        + json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    )
+
+
+def profile_prefix_hash(profile: dict[str, Any] | None) -> str:
+    return hashlib.sha256(canonical_profile_json(profile).encode("utf-8")).hexdigest()[:16]
 
 
 def canonical_analysis_json(analysis: dict[str, Any] | None) -> str:
@@ -408,6 +455,66 @@ def restore_data_uris(html: str, mapping: dict[str, str]) -> str:
     return out
 
 
+def needs_style_context(instruction: str) -> bool:
+    """判断修改指令是否涉及样式/配色/版式；内容类指令可安全剥离 <style>。"""
+    return bool(_STYLE_INTENT_RE.search(instruction or ""))
+
+
+def strip_style_blocks(html: str) -> tuple[str, dict[str, str]]:
+    """把 <style>...</style> 替换为 __STYLE_BLOCK_N__，避免内容类修改浪费大量输入/输出 token。"""
+    mapping: dict[str, str] = {}
+
+    def _repl(match: re.Match[str]) -> str:
+        token = f"__STYLE_BLOCK_{len(mapping)}__"
+        mapping[token] = match.group(0)
+        return token
+
+    return _STYLE_BLOCK_RE.sub(_repl, html or ""), mapping
+
+
+def restore_style_blocks(html: str, mapping: dict[str, str]) -> str:
+    out = html or ""
+    for token, raw in mapping.items():
+        out = out.replace(token, raw)
+    return out
+
+
+def _find_section_span(html: str, section_id: str) -> tuple[int, int] | None:
+    """定位 <section ... data-section-id="section_id">...</section> 的准确起止偏移（支持嵌套 section）。"""
+    if not html or not section_id:
+        return None
+    open_re = re.compile(
+        rf'<section\b[^>]*\bdata-section-id=["\']{re.escape(section_id)}["\'][^>]*>',
+        re.I,
+    )
+    m = open_re.search(html)
+    if not m:
+        return None
+    start = m.start()
+    tag_re = re.compile(r"<(/?)section\b[^>]*>", re.I)
+    depth = 0
+    for tm in tag_re.finditer(html, start):
+        if tm.group(1) == "/":
+            depth -= 1
+            if depth == 0:
+                return start, tm.end()
+        else:
+            depth += 1
+    return None
+
+
+def extract_section_html(html: str, section_id: str) -> str | None:
+    span = _find_section_span(html, section_id)
+    return html[span[0]:span[1]] if span else None
+
+
+def replace_section_html(full_html: str, section_id: str, new_section_html: str) -> str | None:
+    span = _find_section_span(full_html, section_id)
+    if not span:
+        return None
+    return full_html[:span[0]] + new_section_html + full_html[span[1]:]
+
+
 def profile_context_block(profile: dict[str, Any] | None) -> str:
     return "【用户资料库（只读参考，严禁编造未出现事实）】\n" + canonical_profile_json(profile)
 
@@ -433,8 +540,14 @@ def build_interview_questions_user(
     has_analysis = bool(analysis and (analysis.get("requirements") or analysis.get("sections")))
     if has_analysis:
         parts.append(analysis_context_block(analysis))
+        supp = supplement_context_block(profile)
+        if supp:
+            parts.append(supp)
         parts.append(TASK_INTERVIEW_QUESTIONS_CHAT)
     else:
+        supp = supplement_context_block(profile)
+        if supp:
+            parts.append(supp)
         parts.append(TASK_INTERVIEW_QUESTIONS_PROFILE)
     return "\n\n".join(parts)
 
@@ -444,35 +557,52 @@ def build_interview_apply_user(
 ) -> str:
     task = TASK_INTERVIEW_APPLY_CHAT if for_chat else TASK_INTERVIEW_APPLY
     ans_json = json.dumps(answers, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return (
-        profile_context_block(profile)
-        + "\n\n"
-        + task
-        + "\n\n【用户的补充回答】\n"
-        + ans_json
-    )
+    parts = [profile_context_block(profile)]
+    supp = supplement_context_block(profile)
+    if supp:
+        parts.append(supp)
+    parts.append(task)
+    parts.append("【用户的补充回答】\n" + ans_json)
+    return "\n\n".join(parts)
 
 
 def build_generate_user(profile: dict[str, Any], analysis: dict[str, Any]) -> str:
-    return (
-        profile_context_block(profile)
-        + "\n\n"
-        + analysis_context_block(analysis)
-        + "\n\n"
-        + TASK_GENERATE
-    )
+    parts = [
+        profile_context_block(profile),
+        analysis_context_block(analysis),
+    ]
+    supp = supplement_context_block(profile)
+    if supp:
+        parts.append(supp)
+    parts.append(TASK_GENERATE)
+    return "\n\n".join(parts)
 
 
-def build_ai_edit_user(instruction: str, html: str, scope: str = "whole", target: str = "") -> str:
-    scope_note = (
-        f"本次仅针对 section id = {target} 做局部修改。"
-        if scope == "section" and target
-        else "本次可对整份简历做修改。"
-    )
-    # 关键：稳定且庞大的 HTML（含内联 <style>）必须放在易变的修改指令之前，
-    # 这样多轮修改与重试都能命中 <style> 与未改段落的前缀缓存。
+def build_ai_edit_user(
+    instruction: str,
+    html: str,
+    scope: str = "whole",
+    target: str = "",
+    *,
+    section_only: bool = False,
+) -> str:
+    if section_only and target:
+        scope_note = (
+            f"本次仅针对 section id = {target} 做局部修改；上方仅提供了该 <section> 片段，"
+            "请在返回的 html 字段中输出修改后的完整 <section>...</section> 片段。"
+        )
+        label = f"【目标章节 HTML（section id = {target}）】"
+    else:
+        scope_note = (
+            f"本次仅针对 section id = {target} 做局部修改。"
+            if scope == "section" and target
+            else "本次可对整份简历做修改。"
+        )
+        label = "【当前简历 HTML】"
+    # 关键：稳定且庞大的 HTML（含未改段落）必须放在易变的修改指令之前，
+    # 这样多轮修改与重试都能命中前缀缓存。
     return (
-        f"【当前简历 HTML】\n<<<HTML\n{html}\nHTML>>>\n\n"
+        f"{label}\n<<<HTML\n{html}\nHTML>>>\n\n"
         f"{TASK_AI_EDIT}\n\n"
         f"{scope_note}\n修改指令：{instruction}"
     )

@@ -11,9 +11,9 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from .llm import LLMClient, LLMError
+from .llm import LLMClient, LLMError, l1_cache_get, l1_cache_set, make_cache_key
 from .mock import parse_resume_text
-from .prompts import SYSTEM_CORE, build_parse_resume_user
+from .prompts import SYSTEM_CORE, build_parse_resume_user, raw_text_hash
 
 MAX_TEXT_CHARS = 20000
 
@@ -123,16 +123,22 @@ def has_content(data: dict[str, Any]) -> bool:
 
 
 async def parse_profile_text(text: str, client: Optional[LLMClient]) -> dict[str, Any]:
-    """把简历原文解析成 ProfileIn 形状的 dict。LLM 优先，失败回落启发式。"""
+    """把简历原文解析成 ProfileIn 形状的 dict。LLM 优先（带 L1 缓存），失败回落启发式。"""
     text = (text or "").strip()
     if client is not None and client.enabled and text:
+        clipped = text[:MAX_TEXT_CHARS]
+        cache_key = make_cache_key("parse_resume", client, raw_text_hash(clipped))
+        cached = l1_cache_get("parse_resume", cache_key)
+        if cached and has_content(cached):
+            return cached
         try:
             out = await client.chat_json(
                 SYSTEM_CORE,
-                build_parse_resume_user(text[:MAX_TEXT_CHARS]),
+                build_parse_resume_user(clipped),
             )
             data = normalize_profile(out)
             if has_content(data):
+                l1_cache_set("parse_resume", cache_key, client.model, data)
                 return data
         except (LLMError, ValueError):
             pass  # 回落启发式

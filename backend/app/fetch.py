@@ -16,9 +16,9 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .llm import LLMClient, LLMError
+from .llm import LLMClient, LLMError, l1_cache_get, l1_cache_set, make_cache_key
 from .providers import is_local_url
-from .prompts import SYSTEM_CORE, build_extract_url_user
+from .prompts import SYSTEM_CORE, build_extract_url_user, raw_text_hash
 
 FETCH_TIMEOUT = 20.0
 MAX_HTML_BYTES = 2_000_000      # 响应体上限 2MB
@@ -206,8 +206,15 @@ def _heuristic_extract(text: str) -> dict[str, str]:
 
 
 async def extract_jd_from_text(text: str, client: LLMClient | None) -> dict[str, str]:
-    """从网页正文抽取职位名称与岗位要求。LLM 优先，失败回落启发式。"""
+    """从网页正文抽取职位名称与岗位要求。LLM 优先（带 L1 缓存），失败回落启发式。"""
     if client is not None and client.enabled:
+        cache_key = make_cache_key("extract_url", client, raw_text_hash(text))
+        cached = l1_cache_get("extract_url", cache_key)
+        if cached and cached.get("requirements"):
+            return {
+                "job_title": str(cached.get("job_title") or "")[:120],
+                "requirements": str(cached["requirements"])[:MAX_TEXT_CHARS],
+            }
         try:
             out = await client.chat_json(
                 SYSTEM_CORE,
@@ -216,7 +223,9 @@ async def extract_jd_from_text(text: str, client: LLMClient | None) -> dict[str,
             jt = str(out.get("job_title") or "").strip()
             rq = str(out.get("requirements") or "").strip()
             if rq:
-                return {"job_title": jt[:120], "requirements": rq[:MAX_TEXT_CHARS]}
+                res = {"job_title": jt[:120], "requirements": rq[:MAX_TEXT_CHARS]}
+                l1_cache_set("extract_url", cache_key, client.model, res)
+                return res
         except (LLMError, ValueError):
             pass  # 回落启发式
     return _heuristic_extract(text)

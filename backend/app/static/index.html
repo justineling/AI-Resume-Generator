@@ -448,6 +448,10 @@
           <input id="cfg-max-tokens" type="number" min="0" step="1" inputmode="numeric" aria-describedby="cfg-max-tokens-hint" />
           <small class="field-hint" id="cfg-max-tokens-hint">0 = 不限制（由模型服务端决定），默认 0</small>
         </label>
+        <div class="cache-stats-box field-span2">
+          <span class="cache-stats-text" id="cfg-cache-stats">DeepSeek 前缀缓存统计读取中…</span>
+          <button class="btn btn-ghost btn-xs" type="button" id="btn-reset-cache-stats">清零</button>
+        </div>
       </div>
       <div class="action-bar">
         <button class="btn btn-primary" type="button" id="btn-save-settings">保存设置</button>

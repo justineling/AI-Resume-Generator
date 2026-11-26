@@ -84,6 +84,8 @@ export const api = {
     api.post("/api/chats/import-url", { url, auto_generate: !!autoGenerate }),
   getProviders: () => api.get("/api/settings/providers"),
   testLLM: (payload) => api.post("/api/settings/llm/test", payload),
+  getCacheStats: () => api.get("/api/settings/cache-stats"),
+  resetCacheStats: () => api.post("/api/settings/cache-stats/reset", {}),
 };
 
 // --------------------------- WebSocket --------------------------- //

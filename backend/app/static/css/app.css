@@ -1180,6 +1180,11 @@ input[readonly]:focus { border-color: var(--rule-strong); background: var(--surf
 .field-secondary > span { color: var(--muted); font-size: 10.5px; }
 .field-secondary input { font-size: 12.5px; background: var(--surface); border-color: var(--rule); }
 
+.cache-stats-box {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 8px 10px; border: 1px solid var(--rule); background: var(--tint-soft);
+}
+.cache-stats-text { font-family: var(--font-mono); font-size: 11px; color: var(--fg-dim); flex: 1 1 auto; }
 .cps-supplements {
   margin-top: 12px; border: 1px solid var(--rule); background: var(--tint-soft); padding: 8px 11px;
 }

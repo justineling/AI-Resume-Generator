@@ -280,7 +280,7 @@ def _rebuild_all(db_path: str) -> None:
     conn = sqlite3.connect(db_path, isolation_level=None)
     try:
         conn.execute("PRAGMA foreign_keys=OFF")
-        for table in ("chatmessage", "resume", "editlog", "chat", "jobtask", "profile", "appsetting"):
+        for table in ("chatmessage", "resume", "editlog", "chat", "jobtask", "profile", "appsetting", "llmcache"):
             conn.execute(f"DROP TABLE IF EXISTS {table}")
     finally:
         conn.close()

@@ -17,7 +17,7 @@ from sqlmodel import Session
 from .config import settings
 from .db import get_session, init_db
 from .events import hub
-from .llm import get_runtime_config
+from .llm import close_http_clients, get_runtime_config
 from .routers import ai_edit, chats, profile, resumes, settings as settings_router, tasks
 from .scheduler import scheduler
 
@@ -39,6 +39,7 @@ async def lifespan(_app: FastAPI):
     log.info("AI Resume Generator 就绪 -> http://%s:%s", settings.host, port)
     yield
     await scheduler.shutdown()
+    await close_http_clients()
 
 
 app = FastAPI(title="AI Resume Generator", version="1.0.0", lifespan=lifespan)

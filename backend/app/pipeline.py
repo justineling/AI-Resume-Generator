@@ -27,7 +27,7 @@ from sqlmodel import Session, select
 from . import mock, prompts
 from .db import session_scope
 from .events import hub
-from .llm import LLMError, build_client
+from .llm import LLMError, build_client, l1_cache_get, l1_cache_set, make_cache_key
 from .models import Chat, ChatMessage, EditLog, Profile, Resume
 from .renderer import render_resume_html
 
@@ -216,26 +216,35 @@ async def run_chat(chat_id: int, should_cancel: Callable[[], bool] | None = None
         client = build_client(session)
 
     # 2) 岗位解析（分节 + requirements + employer_questions）
-    #    若生成前问答阶段已对同一份 raw_text 解析过，直接复用，省去一次重复 LLM 调用。
+    #    顺序：本对话已存同指纹分析 -> 跨对话 L1 本地缓存 -> LLM / mock。
     _check_cancelled()
     await _emit(chat_id, 25, STAGE_ANALYZE)
     if can_reuse_analysis(existing_analysis, raw_text, client.enabled):
         analysis = existing_analysis
     else:
-        if client.enabled:
-            try:
-                analysis = await client.chat_json(
-                    prompts.SYSTEM_CORE, prompts.build_analyze_user(raw_text)
-                )
-            except (LLMError, ValueError) as exc:
-                raise RuntimeError(f"岗位解析失败：{exc}") from exc
-            source = "llm"
+        cache_key = make_cache_key("analyze", client, prompts.raw_text_hash(raw_text)) if client.enabled else ""
+        cached_analysis = l1_cache_get("analyze", cache_key) if cache_key else None
+        if cached_analysis and cached_analysis.get("requirements"):
+            analysis = stamp_analysis(
+                _normalize_analysis(cached_analysis), raw_text, source="llm", truncated=truncated
+            )
         else:
-            analysis = mock.analyze_job(raw_text)
-            source = "mock"
-        analysis = stamp_analysis(
-            _normalize_analysis(analysis), raw_text, source=source, truncated=truncated
-        )
+            if client.enabled:
+                try:
+                    analysis = await client.chat_json(
+                        prompts.SYSTEM_CORE, prompts.build_analyze_user(raw_text)
+                    )
+                except (LLMError, ValueError) as exc:
+                    raise RuntimeError(f"岗位解析失败：{exc}") from exc
+                source = "llm"
+            else:
+                analysis = mock.analyze_job(raw_text)
+                source = "mock"
+            analysis = stamp_analysis(
+                _normalize_analysis(analysis), raw_text, source=source, truncated=truncated
+            )
+            if client.enabled and cache_key and analysis.get("requirements"):
+                l1_cache_set("analyze", cache_key, client.model, analysis)
 
     with session_scope() as session:
         chat = session.get(Chat, chat_id)
@@ -249,9 +258,12 @@ async def run_chat(chat_id: int, should_cancel: Callable[[], bool] | None = None
     _check_cancelled()
     await _emit(chat_id, 60, STAGE_GENERATE)
     if client.enabled:
+        warm_key = f"{client.base_url}|{client.model}|{prompts.profile_prefix_hash(profile)}"
         try:
             spec = await client.chat_json(
-                prompts.SYSTEM_CORE, prompts.build_generate_user(profile, analysis)
+                prompts.SYSTEM_CORE,
+                prompts.build_generate_user(profile, analysis),
+                warm_prefix_key=warm_key,
             )
         except (LLMError, ValueError) as exc:
             raise RuntimeError(f"内容生成失败：{exc}") from exc
