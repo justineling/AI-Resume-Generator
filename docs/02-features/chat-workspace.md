@@ -47,7 +47,7 @@ flowchart LR
 | 重试 | `#btn-chat-retry` | 仅在 `failed` / `cancelled` 时可见 |
 | 打开简历 | `#btn-chat-open-resume` | 已有简历时可见 |
 | 删除 | `#btn-chat-delete` | 运行中不可删（见 §5） |
-| 资料条 | `#ws-profile-name` / `#ws-profile-badge` / `#btn-chat-profile-edit` / `#btn-chat-profile-reset` | 见 [profile-library.md](./profile-library.md#4-全局资料-vs-对话快照) |
+| 资料条 | `#ws-profile-name` / `#ws-profile-badge` / `#ws-profile-hint` / `#btn-chat-profile-edit`（「仅本岗位微调」） / `#btn-chat-profile-reset`（「还原为 01 资料」，仅已单独微调时可见） | 见 [profile-library.md](./profile-library.md#4-全局资料-vs-对话快照) |
 | 消息流 | `#ws-stream` | 气泡按 `role`、`kind` 渲染；长内容（> 480 字符）默认折叠，「展开全文」按钮切换 |
 | 雇主问题 | `#ws-eq` / `#ws-eq-count` / `#ws-eq-list` | 来自岗位解析的「申请表问题」，**不进简历正文**，仅作准备参考 |
 

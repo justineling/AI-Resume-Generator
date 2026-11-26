@@ -143,6 +143,13 @@ export function initChat({ openResume, switchView: switchTo }) {
   $("#btn-chat-profile-reset").addEventListener("click", resetProfile);
   $("#btn-chat-profile-save").addEventListener("click", saveProfile);
   $("#btn-chat-profile-close").addEventListener("click", () => $("#chat-profile-dialog").close());
+  const gotoGlobal = $("#btn-chat-profile-goto-global");
+  if (gotoGlobal) {
+    gotoGlobal.addEventListener("click", () => {
+      $("#chat-profile-dialog").close();
+      if (switchView) switchView("profile");
+    });
+  }
 
   // 工作区粘贴简历原文 -> 确认后解析并增补进本对话资料（不覆盖）
   document.addEventListener("paste", onWorkspacePaste);
@@ -369,7 +376,28 @@ function renderProfileBar(c) {
   const name = snap.name || "（未填写姓名）";
   const headline = snap.headline ? ` · ${snap.headline}` : "";
   $("#ws-profile-name").textContent = name + headline;
-  $("#ws-profile-badge").hidden = !c.profile_dirty;
+
+  const badge = $("#ws-profile-badge");
+  const hint = $("#ws-profile-hint");
+  const resetBtn = $("#btn-chat-profile-reset");
+  const dirty = !!c.profile_dirty;
+  if (badge) {
+    badge.hidden = false;
+    badge.classList.toggle("is-sync", !dirty);
+    badge.textContent = dirty ? "已单独微调" : "跟随 01 资料库";
+    badge.title = dirty
+      ? "本岗位已单独微调或补充过资料，不再自动跟随「01 资料」"
+      : "生成简历时自动同步「01 资料」里的最新内容";
+  }
+  if (hint) {
+    hint.textContent = dirty
+      ? "仅对本岗位生效，不影响「01 资料」"
+      : "生成时自动使用「01 资料」最新内容";
+  }
+  if (resetBtn) {
+    // 未做过单独微调时已经跟随「01 资料」，无需展示还原按钮，避免让用户困惑
+    resetBtn.hidden = !dirty;
+  }
 }
 
 function renderStream() {
@@ -728,15 +756,22 @@ async function saveProfile() {
 
 async function resetProfile() {
   if (!currentId) return;
+  const ok = await confirmDialog({
+    title: "还原为 01 资料",
+    message: "确定放弃本岗位的单独微调与问答补充，重新同步「01 资料」里的最新内容吗？",
+    confirmText: "确认还原",
+    danger: false,
+  });
+  if (!ok) return;
   try {
     const c = await api.resetChatProfile(currentId);
     currentChat = { ...currentChat, ...c };
     chats.set(currentId, { ...(chats.get(currentId) || {}), ...c });
     renderHead();
     renderList();
-    toast("已恢复为「资料」页里的默认资料", "ok");
+    toast("已还原为「01 资料」里的最新内容", "ok");
   } catch (err) {
-    toast(`重置失败：${err.message}`, "err");
+    toast(`还原失败：${err.message}`, "err");
   }
 }
 

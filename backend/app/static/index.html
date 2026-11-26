@@ -233,12 +233,15 @@
               </header>
 
               <div class="ws-profile" id="ws-profile">
-                <span class="ws-profile-label">本对话的资料</span>
+                <span class="ws-profile-label">本岗位所用资料</span>
                 <span class="ws-profile-name" id="ws-profile-name">—</span>
-                <span class="ws-profile-badge" id="ws-profile-badge" hidden>已单独调整</span>
+                <span class="ws-profile-badge is-sync" id="ws-profile-badge">跟随 01 资料库</span>
+                <span class="ws-profile-hint" id="ws-profile-hint">生成时自动使用「01 资料」最新内容</span>
                 <span class="spacer"></span>
-                <button class="btn btn-ghost btn-sm" type="button" id="btn-chat-profile-edit">编辑资料</button>
-                <button class="btn btn-ghost btn-sm" type="button" id="btn-chat-profile-reset">恢复默认</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="btn-chat-profile-edit"
+                        title="只针对当前岗位微调姓名、定位与简介，不会改动「01 资料」总档案">仅本岗位微调</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="btn-chat-profile-reset" hidden
+                        title="放弃本岗位的单独微调与问答补充，重新同步「01 资料」最新内容">还原为 01 资料</button>
               </div>
 
               <div class="ws-progress" id="ws-progress" hidden role="status" aria-live="polite">
@@ -327,10 +330,10 @@
               </div>
 
               <div class="tabpanel" data-panel="source">
-                <p class="hint">直接编辑 HTML 源码。保存后与所见即所得视图同步。</p>
+                <p class="hint">直接编辑 HTML 源码。切回所见即所得或离开页面时会自动同步并保存。</p>
                 <textarea id="source-area" class="code-area code-area-tall" spellcheck="false"></textarea>
                 <div class="action-bar">
-                  <button class="btn btn-ghost" type="button" id="btn-apply-source">应用到编辑器</button>
+                  <button class="btn btn-ghost" type="button" id="btn-apply-source">立即应用到编辑器</button>
                 </div>
               </div>
 
